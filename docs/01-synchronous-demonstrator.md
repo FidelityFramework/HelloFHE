@@ -25,6 +25,8 @@ sequenceDiagram
 
 The evaluator function receives evaluator state and ciphertext through an interface without decryption. The executable still holds the client's secret key. Isolating an untrusted evaluator requires a separate process.
 
+For the synchronous experiment, make ciphertext allocation and release ownership explicit on both client and evaluator call surfaces. The input produced by client encryption and the result admitted by the client may have different owners from the evaluator's temporary square. Before separating processes, select a client-owned release operation or a shared carrier contract with a documented allocator. Deserialization allocates a new carrier in the receiving process; retiring the sender's carrier and the received copy are separate lifetime events.
+
 ## Clef source
 
 [Experiment.clef](../src/Experiment.clef) contains the synchronous orchestration. [Protocol.clef](../src/Protocol.clef) defines the local `ClientCalls` and `EvaluatorCalls` records for first-party Clef operations in Fidelity.Cryptography. Their state and value types are abstract.
@@ -91,5 +93,7 @@ At the add boundary the live ciphertext set is bounded: original input, square t
 | Clef proof path | Inspect the PSG participants, generated obligations, MLIR/SMT correspondence and checked lowering evidence for the actual Clef kernels |
 
 The expected output for input `6` is `HelloFHE: encrypted evaluation returned 42`. Print it only after status `0`.
+
+The status and output above are visible to a trusted local operator. For a remote evaluator, keep decryption results and comparison-dependent diagnostics inside the client trust boundary, and apply the reply authentication and observation model in [05](05-actor-lifecycle-and-storage.md). Define decryption failure for structurally invalid or incompatible input separately from a decoded result that does not match the reference. A well-formed ciphertext does not inherently carry an integrity verdict.
 
 The implementation work is detailed in [02: First-party Clef cryptography](02-first-party-cryptography.md). Its proof-instrumentation acceptance is defined in [03: Tier 1-4 proof instrumentation](03-proof-instrumentation.md).

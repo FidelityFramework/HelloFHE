@@ -23,6 +23,8 @@ The demonstration should show the actual `a`, `b`, `q`, widened `s`, reduction a
 
 Next admit negacyclic polynomial multiplication. For coefficient lifts bounded in absolute value by `B`, a schoolbook product coefficient is bounded by `N * B * B` before any additional cross-term factor. Retain the signed fold at `X^N = -1`, actual accumulator bounds, exact capacity and reduction semantics. BFV's scale/round kernel then needs its specified lifted inputs, rounding convention, widened products and error relation. The modular-addition proof does not automatically justify either of these operations.
 
+For a multi-limb profile, register the applicable Chinese remainder correspondence between the selected coprime limb basis and the reference coefficient ring. Connect basis extension, reconstruction and scale/round to their exact input ranges and rounding rule. The required proof depends on the chosen multiplication variant; derive its intermediate bounds rather than importing a bound from a different representation.
+
 ## The tiered workload
 
 | Tier | HelloFHE judgments | Instrumentation to inspect |
@@ -56,6 +58,46 @@ For the modular-addition slice, inspect the actual lowered arithmetic and the co
 
 A preservation-certified edge transports its checked evidence. Otherwise re-dispatch the affected obligation against the lowered form at the matching scope. Record the checker, semantic connection and proof dependencies for each result. A timeout, unsupported query or missing semantic correspondence blocks the dependent commitment. Do not erase it while retaining the program artifact as accepted.
 
+For the deployment observer model, identify which client messages, errors, retries and timing observations are visible to the Worker, evaluator or another adversary. State which observations can depend on decryption and prove or otherwise justify the selected non-disclosure claim under that model. Tie the selected sampler distributions, modulus representation and square/add noise premises to their actual implementation and profile. Functional decryption checks do not establish these confidentiality or correctness assumptions.
+
+The Falcon fixed-point case provides a second workload for the same proof architecture. Its key-dependent checks, magnitude bounds, numerical precision, sampler-distribution argument and lowered constant-time behavior have different domain laws from BFV's ring, scaling and noise-correctness laws. CCS/Baker should connect each workload's actual premises to the values and operations that consume them. Alex carries the settled evidence correspondence; preservation or scoped re-dispatch connects it to the chosen MLIR and artifact. See [02](02-first-party-cryptography.md#falcon-fixed-point-and-post-quantum-fhe).
+
+Investigate format selection as a joint constraint over scale, range, intermediate width, rounding, required error and target operations. A chosen fixed iteration count is one premise for a timing argument, not a complete constant-time proof. Examine lowered branches, memory access and target instruction behavior under the declared observer model. Probabilistic tails, cryptographic assumptions and measured timing remain identified separately from deterministic arithmetic proofs.
+
+## A connected Falcon-to-HelloFHE proof path
+
+The fixed-point Falcon work gives HelloFHE a concrete way to organize a larger cryptographic judgment. The individual claims are different, but each needs a chain connecting mathematical assumptions to a running artifact. The following map identifies what each domain contributes and how the compiler can compose it.
+
+| Connection | Falcon signing investigation | HelloFHE BFV investigation |
+| --- | --- | --- |
+| Admission | Candidate-key checks establish the particular key-dependent premises required by the signer analysis. | The client and evaluator admit the selected scheme, parameter profile, encoding, component form and required public material. The client admits the clear input before encryption. |
+| Numerical range | Bounds cover the signing intermediates subject to the paper's stated probability conditions. | Operand, polynomial, basis-conversion and multiplication intermediates require bounds for the selected variant. Noise after square and add must satisfy its decoding premise. |
+| Precision | Fixed-point approximation and sampler error must meet the signature scheme's distribution and security requirements. | BFV's exact plaintext relation needs its specified scale/round operation. A fixed-point kernel approximation, if used, adds an error obligation to that relation. |
+| Security | Signature security, random sampling and leakage assumptions concern the particular signer and key handling. | Ring-LWE and sampler assumptions, confidentiality, key custody and client-visible decryption reactions concern the chosen FHE and protocol profile. |
+| Artifact | Target operations must preserve the admitted numerical and leakage claims. | The same preservation question applies to the modular kernels, sampler, decode path and authenticated service boundary. |
+
+The compiler's contribution is to preserve the **connection**, not to replace the underlying cryptographic theorem. For example, when a BFV square consumes a coefficient array, its PSG relationship can connect the array's identity and representation to the profile, input bounds, intermediate capacity and instantiated multiplication law. The following add consumes the square and original input, including their different component counts. The decryption judgment connects the three-component output and client's secret state to the same context and the selected noise premise. Each relationship names the actual source participants and its evidence dependencies.
+
+For the worked Barrett limb in [04](04-cache-aware-compilation.md#worked-fixed-point-example-one-barrett-limb), the evidence chain is more local:
+
+1. A public profile supplies the modulus, limb width and precomputed reciprocal; the input operation supplies operand bounds.
+2. The quotient-estimate law consumes those premises and establishes the candidate remainder range `0 ≤ r_prime < 3q`.
+3. Width obligations cover the exact products, shifts, comparisons and corrections in the chosen representation.
+4. The modular law identifies the corrected output with the input product modulo `q`.
+5. A lowering or relational argument connects those operations and bounds to the selected scalar or vector artifact. A target-specific leakage argument treats the correction and multiplication under the declared observer model.
+
+Those steps are composed at the applicable scope. A proof of the quotient estimate is not a proof that the emitted comparison is constant time. A test of the emitted comparison is not, by itself, a proof of the BFV noise theorem. The value of the PSG is that the links among these claims, and their dependencies on the actual program and target, are made explicit enough to inspect and revalidate when a participant changes.
+
+### Deterministic, probabilistic and computational premises
+
+Record the kind of each premise in the theorem instance. A deterministic range law can establish that a given product fits a widened word for every admitted operand. A probabilistic statement may bound the chance that a specified sampler or noise variable exceeds an allowed region. A computational security assumption states an adversary model and an assumed hard problem at specified parameters. A measurement records what happened for a workload on an artifact and target. These forms can support a combined engineering argument, but one does not silently discharge another.
+
+For example, if a sampler is changed to reject values outside a bound, prove or cite the distribution relation for the exact rejection procedure and include any variable-time or retry behavior in its observer model. Alternatively, an unbounded sampler may support a probabilistic correctness statement with an explicit tail. Select the route based on the scheme specification and security analysis. Do not infer that a measured maximum establishes a universal bound or that a numerical tail probability alone establishes post-quantum security.
+
+### A source rewrite and its evidence
+
+`x*x+x` and `x*(x+1)` are equal in an appropriate ring, but a compiler transformation must justify more than the algebraic identity. It must establish the source evaluation and effect conditions, encoding of the added constant, evaluation order where observable, ciphertext component and resource behavior, and the resulting noise and representation premises. A CCS/Baker-owned transformation can be considered when those obligations and any required relational evidence are satisfied. If the source or realized artifact changes, invalidate or transport the corresponding evidence according to the actual transformation. A backend must not assume the new circuit is covered by the old circuit's proof merely because both return 42 for input 6.
+
 The inspection record joins the Clef source, PSG participants, lowered operation/condition, theorem or checker dependencies and final artifact identity. Generated Rocq material belongs to the managed proof pipeline. Retained traces describe that chain for diagnostics. They neither authorize the program nor become runtime tags inside ciphertext.
 
 ## Failure cases
@@ -66,9 +108,12 @@ The inspection record joins the Clef source, PSG participants, lowered operation
 | Narrow the sum or polynomial accumulator below its bound | The representation/overflow obligation fails or remains unresolved; no silent truncation |
 | Replace negacyclic subtraction at the fold with addition | The polynomial-law/realization comparison distinguishes the changed ring operation |
 | Change a BFV scale or rounding boundary | The instantiated correctness relation and affected lowering evidence must be re-established |
+| Reduce an intermediate before a required lift or scale/round step | Check the selected multiplication law and intermediate-range premises; use a constructed counterexample or an undischarged obligation to distinguish an invalid ordering |
 | Substitute a different parameter/encoding or component count | Context/shape relations and dependent theorem instances are invalidated |
 | Change sampling or make a secret control a branch/address | The distribution/leakage judgment is re-established under the declared model; round-trip success cannot satisfy it |
 | Drop an obligation, swap operand correspondence or reuse stale evidence during lowering | The source/PSG/MLIR/artifact binding check refuses the commitment |
 | Retire a coefficient region while a deferred computation still borrows it | Resource/lifetime and lowered-realization evidence no longer establish the operation |
 
 The first acceptance increment executes the modular-addition positive case and its range/width/binding mutations. It then grows to polynomial multiplication, BFV scale/round, sampling and the full greeting. Each increment reports generated obligations, discharged evidence and residuals together. The expected result `42` must be accompanied by that evidence.
+
+Investigate an isolated test-only decryption-reaction oracle as a negative control. Use a deliberately insecure fixture and a test-owned key to establish whether the specified attacker-visible result allows a secret-dependent distinction. Keep the construction and observations inside the test harness. The production claim must account for the actual authentication boundary and observable messages, retries and timing; a finite negative test alone cannot prove the absence of a reaction channel.

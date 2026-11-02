@@ -75,6 +75,7 @@ Record the sources consulted and credit the ideas used. Write the Clef implement
 | Separate component shape from scale/round | Scalar ring product and BFV multiplication | Shape/width conditions in MLIR/SMT plus checked domain-law instances |
 | Separate multiplication from relinearization | First three-component path, then optional Clef relinearization | Decryption/component correspondence and later realization relation |
 | Separate scalar arithmetic from acceleration | Original Clef modular kernels, then NTT/SIMD | Scalar laws, transform correctness and optimized-realization evidence |
+| Separate mathematical modulus from its stored basis | Multi-limb scalar reference or RNS implementation selected from the admitted profile | CRT, basis-conversion and scale/round correspondence, with intermediate capacity and noise premises |
 | Separate visible experiment from cryptographic internals | HelloFHE's existing synchronous application | Expected clear answers, stage failures and resource retirement |
 
 See [02](02-first-party-cryptography.md) for cryptographic design, [03](03-proof-instrumentation.md) for instrumentation, and [06](06-implementation-and-acceptance.md) for acceptance gates. This note records OpenFHE sources and attribution.

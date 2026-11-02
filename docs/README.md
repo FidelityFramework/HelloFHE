@@ -16,7 +16,7 @@ HelloFHE uses a synchronous encrypted square/add to exercise first-party Clef cr
 | [07: Sources and provenance](07-sources-and-provenance.md) | Repository revisions, inspected spans, retrieval scope and reference boundaries. |
 | [08: OpenFHE study and attribution](08-openfhe-study-and-attribution.md) | Local checkouts, inspected sources and their use in original Clef algorithms and proofs. |
 
-Read 00 through 03 for the first demonstrator and its proof path. Documents 04 and 05 cover optimization and service extensions. Document 06 lists implementation and acceptance gates, 07 records provenance, and 08 maps the OpenFHE sources used in the study.
+Read 00 through 03 for the first demonstrator and its proof path. Documents 04 and 05 cover optimization, actor services and Firecracker/Worker deployment. Document 06 lists implementation and acceptance gates, 07 records provenance, and 08 maps the OpenFHE sources used in the study.
 
 ## Ownership
 
