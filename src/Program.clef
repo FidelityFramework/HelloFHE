@@ -1,17 +1,85 @@
 module HelloFHE.Program
 
-[<EntryPoint>]
-let main argv =
-    // A clear-reference smoke example, not an encryption demonstration.
-    // Interactive input follows when the checked-input boundary is available.
-    match HelloFHE.Arithmetic.calculate 6 with
-    | Some answer ->
-        if answer = 42 then
-            Console.writeln "HelloFHE reference: 6 * 6 + 6 = 42"
-            0
+open HelloFHE.Arithmetic
+
+// Strict signed decimal parser: admits optional leading '-' followed by 1..10 ASCII digits.
+let parseStrictInt (s: string) : int option =
+    let bytes = String.toBytes s
+    let len = bytes.Length
+    if len = 0 || len > 11 then
+        None
+    else
+        let isNeg = bytes.[0] = 45
+        let startIdx = if isNeg then 1 else 0
+        if startIdx >= len || (len - startIdx) > 10 then
+            None
         else
-            Console.writeln "HelloFHE reference: unexpected result"
-            1
-    | None ->
-        Console.writeln "HelloFHE reference: input outside 0..100"
+            let mutable i = startIdx
+            let mutable acc = 0
+            let mutable ok = true
+            while i < len && ok do
+                let b = bytes.[i]
+                if b >= 48 && b <= 57 then
+                    acc <- acc * 10 + (b - 48)
+                else
+                    ok <- false
+                i <- i + 1
+            if not ok then None
+            elif isNeg then Some (0 - acc)
+            else Some acc
+
+let formatBoundary (x: int) : string =
+    match Arithmetic.calculate x with
+    | Some y -> $"BOUNDARY:{x}=Some({y})"
+    | None -> $"BOUNDARY:{x}=None"
+
+let runBoundaryChecks () : int =
+    let r0 = Arithmetic.calculate 0
+    let r6 = Arithmetic.calculate 6
+    let r100 = Arithmetic.calculate 100
+    let rNeg1 = Arithmetic.calculate (-1)
+    let r101 = Arithmetic.calculate 101
+    Console.writeln (formatBoundary 0)
+    Console.writeln (formatBoundary 6)
+    Console.writeln (formatBoundary 100)
+    Console.writeln (formatBoundary (-1))
+    Console.writeln (formatBoundary 101)
+    let ok =
+        match r0, r6, r100, rNeg1, r101 with
+        | Some 0, Some 42, Some 10100, None, None -> true
+        | _ -> false
+    if ok then 0 else 1
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length = 1 && argv.[0] = "--check-boundaries" then
+        runBoundaryChecks ()
+    elif argv.Length = 2 && argv.[0] = "--eval" then
+        match parseStrictInt argv.[1] with
+        | None ->
+            Console.writeln "RESULT:Malformed"
+            2
+        | Some x ->
+            match Arithmetic.calculate x with
+            | Some y ->
+                Console.writeln $"RESULT:Some({y})"
+                0
+            | None ->
+                Console.writeln "RESULT:None"
+                2
+    elif argv.Length = 0 then
+        // Default clear-reference smoke example, not an encryption demonstration.
+        match Arithmetic.calculate 6 with
+        | Some answer ->
+            if answer = 42 then
+                Console.writeln "HelloFHE reference: 6 * 6 + 6 = 42"
+                0
+            else
+                Console.writeln "HelloFHE reference: unexpected result"
+                1
+        | None ->
+            Console.writeln "HelloFHE reference: input outside 0..100"
+            2
+    else
+        Console.writeln "Usage: hellofhe-reference [--check-boundaries | --eval <int>]"
         2

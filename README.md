@@ -2,30 +2,39 @@
 
 HelloFHE is a Clef project for evaluating `x * x + x` on encrypted integers. The client encrypts the input and decrypts the result. Input `6` produces `42`.
 
-The cryptographic implementation belongs in first-party Clef within Fidelity.Cryptography. OpenFHE and published algorithms provide reference material. HelloFHE also exercises Tier 1-4 proof instrumentation in the PSG hypergraph and SMT lowering through MLIR. Acceptance requires evidence for the computation and its lowering.
+The cryptographic implementation resides in first-party Pure-NTU Clef within [Fidelity.Cryptography](https://forge.spkez.dev/FidelityFramework/Fidelity.Cryptography). HelloFHE exercises Tier 1-4 proof instrumentation in the Clef ProofKernel, PSG hypergraph, and MLIR/SMT lowering; acceptance requires evidence for the computation and its lowering under Bozzetto leases.
 
 ## Source
 
-The source defines a synchronous encrypt/evaluate/decrypt flow with explicit cleanup. `Program.clef` runs the clear reference.
+The source defines the checked clear reference and the synchronous encrypt/evaluate/decrypt flow with explicit resource retirement.
 
 | File | Responsibility |
 | --- | --- |
-| [Arithmetic.clef](src/Arithmetic.clef) | Input admission and one shared square/add sequence |
-| [Protocol.clef](src/Protocol.clef) | Local client/evaluator call surfaces and later message shapes |
-| [Experiment.clef](src/Experiment.clef) | Synchronous encrypted flow and resource retirement |
-| [Program.clef](src/Program.clef) | Clear-reference entry point |
+| [src/Arithmetic.clef](src/Arithmetic.clef) | Input admission (`0..100`), Tier 2 bounds, and shared square/add sequence |
+| [src/Protocol.clef](src/Protocol.clef) | Local client/evaluator call surfaces and message boundary shapes |
+| [src/Experiment.clef](src/Experiment.clef) | Synchronous encrypted flow and resource retirement |
+| [src/Program.clef](src/Program.clef) | Checked CLI entry point (`--check-boundaries`, `--eval <int>`, default `6 -> 42`) |
 | [HelloFHE.fidproj](HelloFHE.fidproj) | Console project and ordered source files |
+| [tests/HelloFHE.Validation](tests/HelloFHE.Validation/HelloFHE.Validation.fsproj) | Typed `.NET` validation harness run under Bozzetto leases |
 
-The admitted clear input range is `0..100`, with results in `0..10100`. Connect the first-party cryptographic operations through the client and evaluator interfaces. The first milestone uses one synchronous executable; packing, cache-aware SIMD, process isolation, actors and storage are later extensions.
+The admitted clear input range is `0..100`, with results in `0..10100`.
 
-## Documentation
+## Documentation (Forgejo Wiki)
 
-[Start with the documentation index](docs/README.md). The numbered documents cover foundations, the demonstrator, cryptography, proofs, optimization, service lifecycle, acceptance and sources.
+All project design documents and architectural rulings live in the [HelloFHE Wiki](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki):
 
-## Working with Composer
+- [Home](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Home)
+- [Architectural Decision Ledger](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Architectural-Decision-Ledger)
+- [Overview and Foundations](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Overview-and-Foundations)
+- [First Party Cryptography](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/First-Party-Cryptography)
+- [Tier 1 to 4 Proof Instrumentation](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Tier-1-to-4-Proof-Instrumentation)
+- [Cache Aware Compilation](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Cache-Aware-Compilation)
+- [Actor Lifecycle and Storage](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Actor-Lifecycle-and-Storage)
+- [Implementation and Acceptance](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Implementation-and-Acceptance)
+- [Sources Provenance and OpenFHE Study](https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki/Sources-Provenance-and-OpenFHE-Study)
 
-The manifest selects the sibling Linux x86_64 platform package at `../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj`. Another deployment needs its corresponding admitted platform selection. Source order is arithmetic, protocol, experiment, entry point.
+## Working with Composer and Bozzetto
 
-Use the established Bozzetto/Composer workflow for native validation: open the `.fidproj`, reserve before editing source, build through the provider and run the accepted artifact through `composer_run_current`. Local controller authority and required build/test leases still apply.
+`HelloFHE.fidproj` targets a 64-bit native executable (`[platform] word_size = 64`). Source order is arithmetic, protocol, experiment, entry point.
 
-Work in this primary checkout and keep scratch fixtures, logs and generated artifacts under ignored `build/`. The [sources and provenance](docs/07-sources-and-provenance.md) identify the implementation references and evidence boundaries.
+Run builds (`clef build HelloFHE.fidproj`) and `.NET` validation suites (`dotnet run --project tests/HelloFHE.Validation`) in this primary checkout under a Bozzetto lease. Keep scratch fixtures, logs, and generated artifacts under ignored `build/`.

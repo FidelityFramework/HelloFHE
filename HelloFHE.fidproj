@@ -1,13 +1,13 @@
 [package]
 name = "HelloFHE"
 version = "0.1.0"
-description = "A Clef scaffold for an encrypted arithmetic greeting"
+description = "First-party Pure-NTU Clef demonstrator for encrypted x * x + x"
 
 [compilation]
-target = "cpu"
+target = "executable"
 
-[dependencies]
-platform = { path = "../Fidelity.Platform/Profiles/Linux_x86_64_Default/Fidelity.Platform.fidproj" }
+[platform]
+word_size = 64
 
 [build]
 sources = [
@@ -17,4 +17,4 @@ sources = [
   "src/Program.clef",
 ]
 output = "hellofhe-reference"
-output_kind = "console"
+output_kind = "executable"

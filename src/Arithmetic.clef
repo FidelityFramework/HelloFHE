@@ -1,34 +1,56 @@
 module HelloFHE.Arithmetic
 
-// One application circuit, parameterized by completed provider operations.
-// square/add return independent owned values. On failure they retain no new
-// resource; release cannot throw or leave deferred work borrowing the retired region.
-let polynomial
-    (square: 'Value -> Result<'Value, 'Failure>)
-    (add: 'Value -> 'Value -> Result<'Value, 'Failure>)
-    (release: 'Value -> unit)
-    (value: 'Value) : Result<'Value, 'Failure> =
-    match square value with
-    | Error failure -> Error failure
-    | Ok squared ->
-        match add squared value with
-        | Error failure ->
-            release squared
-            Error failure
-        | Ok answer ->
-            release squared
-            Ok answer
+signature
+    val polynomial
+        (square: 'Value -> Result<'Value, 'Failure>)
+        (add: 'Value -> 'Value -> Result<'Value, 'Failure>)
+        (release: 'Value -> unit)
+        (value: 'Value) : Result<'Value, 'Failure>
+    val calculateAdmitted (x: int) : int
+    val calculate (x: int) : int option
+end
 
-let private squareClear (x: int) : Result<int, unit> = Ok (x * x)
-let private addClear (left: int) (right: int) : Result<int, unit> = Ok (left + right)
-let private releaseClear (_: int) : unit = ()
+module Arithmetic =
+    // One application circuit, parameterized by completed provider operations.
+    // square/add return independent owned values. On failure they retain no new
+    // resource; release cannot throw or leave deferred work borrowing the retired region.
+    let polynomial
+        (square: 'Value -> Result<'Value, 'Failure>)
+        (add: 'Value -> 'Value -> Result<'Value, 'Failure>)
+        (release: 'Value -> unit)
+        (value: 'Value) : Result<'Value, 'Failure> =
+        match square value with
+        | Error failure -> Error failure
+        | Ok squared ->
+            match add squared value with
+            | Error failure ->
+                release squared
+                Error failure
+            | Ok answer ->
+                release squared
+                Ok answer
 
-// The guard admits x in [0, 100], so x*x+x is in [0, 10100].
-// Clear operations use the same polynomial; no encryption is simulated.
-let calculate (x: int) : int option =
-    if x < 0 || x > 100 then
-        None
-    else
-        match polynomial squareClear addClear releaseClear x with
-        | Ok answer -> Some answer
-        | Error _ -> None
+    let squareClear (x: int) : Result<int, unit> = Ok (x * x)
+    let addClear (left: int) (right: int) : Result<int, unit> = Ok (left + right)
+    let releaseClear (_: int) : unit = ()
+
+    // Tier 2 verified clear evaluation over the admitted input range [0, 100]:
+    // proves 0 <= x * x <= 10000 and 0 <= x * x + x <= 10100 with zero overflow.
+    let calculateAdmitted (x: int) : int =
+        require (0 <= x && x <= 100)
+        ensure (fun r -> 0 <= r && r <= 10100)
+        let sq = x * x
+        prove (0 <= sq && sq <= 10000)
+        sq + x
+
+    // Checked clear entry point: admits x in [0, 100], returning Some(x*x+x) in [0, 10100]
+    // via the shared polynomial sequence, or None outside [0, 100].
+    // Clear operations use the same polynomial; no encryption is simulated.
+    let calculate (x: int) : int option =
+        if x < 0 || x > 100 then
+            None
+        else
+            let _verified = calculateAdmitted x
+            match polynomial squareClear addClear releaseClear x with
+            | Ok answer -> Some answer
+            | Error _ -> None

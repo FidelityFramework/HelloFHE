@@ -1,5 +1,6 @@
 module HelloFHE.Experiment
 
+open HelloFHE.Arithmetic
 open HelloFHE.Protocol
 
 // The caller retains input; polynomial retires its square temporary and returns
@@ -8,7 +9,7 @@ let evaluate
     (calls: EvaluatorCalls<'Evaluator, 'Ciphertext, 'Failure>)
     (state: 'Evaluator)
     (input: 'Ciphertext) : Result<'Ciphertext, 'Failure> =
-    HelloFHE.Arithmetic.polynomial
+    Arithmetic.polynomial
         (fun value -> calls.Square state value)
         (fun left right -> calls.Add state left right)
         calls.ReleaseCiphertext
@@ -21,7 +22,7 @@ let run
     (client: ClientCalls<'Client, 'Evaluator, 'Ciphertext, 'Failure>)
     (worker: EvaluatorCalls<'Evaluator, 'Ciphertext, 'Failure>)
     (input: int) : int =
-    match HelloFHE.Arithmetic.calculate input with
+    match Arithmetic.calculate input with
     | None -> 2
     | Some expected ->
         match client.Create () with
