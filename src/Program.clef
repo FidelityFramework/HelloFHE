@@ -2,6 +2,7 @@ module HelloFHE.Program
 
 open HelloFHE.Arithmetic
 open HelloFHE.BfvProvider
+open HelloFHE.PackedBatch
 
 // Strict signed decimal parser: admits optional leading '-' followed by 1..10 ASCII digits.
 let parseStrictInt (s: string) : int option =
@@ -117,6 +118,12 @@ let main (argv: string array) : int =
         runFheSync ()
     elif argv.Length = 1 && argv.[0] = "--fhe-faults" then
         runFheFaults ()
+    elif argv.Length = 1 && argv.[0] = "--fhe-packed" then
+        PackedBatch.runPackedSuite ()
+    elif argv.Length = 3 && argv.[0] = "--bench" then
+        match parseStrictInt argv.[2] with
+        | Some iters -> PackedBatch.runBenchOp argv.[1] iters
+        | None -> 2
     elif argv.Length = 2 && argv.[0] = "--eval" then
         match parseStrictInt argv.[1] with
         | None ->
@@ -140,5 +147,5 @@ let main (argv: string array) : int =
             Console.writeln $"HelloFHE BFV failed: exit={s.ExitCode}"
             1
     else
-        Console.writeln "Usage: hellofhe-reference [--check-boundaries | --eval <int> | --fhe-sync | --fhe-faults]"
+        Console.writeln "Usage: hellofhe-reference [--check-boundaries | --eval <int> | --fhe-sync | --fhe-faults | --fhe-packed | --bench <op> <iters>]"
         2

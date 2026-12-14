@@ -21,6 +21,7 @@ sources = [
   "src/Protocol.clef",
   "src/Experiment.clef",
   "src/BfvProvider.clef",
+  "src/PackedBatch.clef",
   "src/Program.clef",
 ]
 output = "hellofhe-reference"

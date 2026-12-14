@@ -1,0 +1,418 @@
+///{ HelloFHE Increment 4-5 Packed SIMD Batching, Cache-Aware NTT, and Relinearization (#5).
+     Consumes Fidelity.Cryptography.Fhe.BfvNttRnsEval & BfvNttRns (4-limb BEHZ RNS Q=120b <= 214,
+     t=65537 == 1 mod 2N) to verify:
+       1. Packed [0, 6, 100] -> [0, 42, 10100] agreeing with scalar baseline (unrelin 3-comp & relin 2-comp).
+       2. Active lengths 1, 3, S-1, S and multi-batch split S+1 with zero-padding preservation.
+       3. Cache-aware L1-tiled NTT vs untiled NTT exact coefficient equality.
+       4. Negative controls: non-primitive twiddle root, invalid active length, swapped slot order, non-canonical input.
+       5. Separate packing-SIMD vs cache-tiling benchmark primitives.
+}///
+module HelloFHE.PackedBatch
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Fhe.BfvNttRns
+open HelloFHE.Arithmetic
+
+signature
+    val runPackedSuite () : int
+    val runBenchOp (op: string) (iters: int) : int
+end
+
+module PackedBatch =
+    let makeSeed32 (tag: int) : int array =
+        let s : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 32 do
+            s.[i] <- ((tag * 61 + i * 31 + 13) &&& 255)
+            i <- i + 1
+        s
+
+    let arraysEqual (a: int array) (b: int array) : bool =
+        if a.Length <> b.Length then false
+        else
+            let mutable ok = true
+            let mutable i = 0
+            while i < a.Length && ok do
+                if a.[i] <> b.[i] then ok <- false
+                i <- i + 1
+            ok
+
+    let expectedClear (x: int) : int =
+        match Arithmetic.calculate x with
+        | Some y -> y
+        | None -> -1
+
+    // Run one packed batch slice (startOffset, activeCount) over (sk, ek, ctx, slotPlan),
+    // verifying BOTH relinearized 2-comp decrypt and zero-padding preservation on slots [activeCount..S-1].
+    let verifyPackedSlice
+        (n: int)
+        (slotPlan: BfvNttPlan)
+        (sk: BfvRnsSecretKey)
+        (ek: BfvRnsEncryptionKey)
+        (ctx: BfvRnsPublicContext)
+        (inputs: int array)
+        (startOffset: int)
+        (activeCount: int)
+        (seedTag: int)
+        (checkUnrelin: bool) : bool =
+        let ptIn : int array = Array.zeroCreate n
+        let encSeed = makeSeed32 seedTag
+        let encRes = BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray inputs)) startOffset activeCount (View.ofArray ptIn)
+        match encRes with
+        | Error _ ->
+            Octets.zeroize (View.ofArray ptIn)
+            Octets.zeroize (View.ofArray encSeed)
+            false
+        | Ok () ->
+            let ctRes = BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray ptIn)) (View.asReadOnly (View.ofArray encSeed))
+            Octets.zeroize (View.ofArray ptIn)
+            Octets.zeroize (View.ofArray encSeed)
+            match ctRes with
+            | Error _ -> false
+            | Ok ct2 ->
+                let relinOk =
+                    match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct2 with
+                    | Error _ -> false
+                    | Ok ctRel ->
+                        let decPoly : int array = Array.zeroCreate n
+                        let decSlots : int array = Array.zeroCreate n
+                        let ok =
+                            match BfvNttRns.rnsDecryptCt2Into sk ctRel (View.ofArray decPoly) with
+                            | Error _ -> false
+                            | Ok () ->
+                                match BfvNttRnsEval.decodePackedSlotsInto slotPlan (View.asReadOnly (View.ofArray decPoly)) (View.ofArray decSlots) with
+                                | Error _ -> false
+                                | Ok () ->
+                                    let mutable allMatch = true
+                                    let mutable i = 0
+                                    while i < n && allMatch do
+                                        let expVal =
+                                            if i < activeCount then expectedClear inputs.[startOffset + i]
+                                            else 0
+                                        if decSlots.[i] <> expVal then allMatch <- false
+                                        i <- i + 1
+                                    allMatch
+                        Octets.zeroize (View.ofArray decPoly)
+                        Octets.zeroize (View.ofArray decSlots)
+                        ok
+                if not relinOk then false
+                elif not checkUnrelin then true
+                else
+                    match BfvNttRnsEval.rnsEvalQuadraticUnrelin ctx ct2 with
+                    | Error _ -> false
+                    | Ok ct3 ->
+                        let decPoly3 : int array = Array.zeroCreate n
+                        let decSlots3 : int array = Array.zeroCreate n
+                        let ok3 =
+                            match BfvNttRns.rnsDecryptCt3Into sk ct3 (View.ofArray decPoly3) with
+                            | Error _ -> false
+                            | Ok () ->
+                                match BfvNttRnsEval.decodePackedSlotsInto slotPlan (View.asReadOnly (View.ofArray decPoly3)) (View.ofArray decSlots3) with
+                                | Error _ -> false
+                                | Ok () ->
+                                    let mutable allMatch = true
+                                    let mutable i = 0
+                                    while i < n && allMatch do
+                                        let expVal =
+                                            if i < activeCount then expectedClear inputs.[startOffset + i]
+                                            else 0
+                                        if decSlots3.[i] <> expVal then allMatch <- false
+                                        i <- i + 1
+                                    allMatch
+                        Octets.zeroize (View.ofArray decPoly3)
+                        Octets.zeroize (View.ofArray decSlots3)
+                        ok3
+
+    let makeBoundedInputs (count: int) : int array =
+        let arr : int array = Array.zeroCreate count
+        let mutable i = 0
+        while i < count do
+            arr.[i] <-
+                if i = 0 then 0
+                elif i = 1 then 6
+                elif i = 2 then 100
+                else (i * 17 + 5) % 101
+            i <- i + 1
+        arr
+
+    let verifySplitSPlus1 (prof: BfvRnsProfile) (seedBase: int) : bool =
+        let n = prof.DegreeN
+        let totalInputs = n + 1
+        let inputs = makeBoundedInputs totalInputs
+        let batchesOk =
+            match BfvNttRnsEval.packedBatchCount n totalInputs with
+            | Ok 2 -> true
+            | _ -> false
+        if not batchesOk then false
+        else
+            let kgSeed = makeSeed32 seedBase
+            let res =
+                match BfvNttRnsEval.createPlaintextSlotPlan n,
+                      BfvNttRns.rnsKeygenInternal prof (500 + n) (View.asReadOnly (View.ofArray kgSeed)) with
+                | Ok slotPlan, Ok (sk, ek) ->
+                    let ctx = BfvNttRns.rnsEncryptionPublicContext ek
+                    let b0 = verifyPackedSlice n slotPlan sk ek ctx inputs 0 n (seedBase + 1) false
+                    let b1 = verifyPackedSlice n slotPlan sk ek ctx inputs n 1 (seedBase + 2) false
+                    BfvNttRns.destroyRnsSecretKey sk
+                    b0 && b1
+                | _ -> false
+            Octets.zeroize (View.ofArray kgSeed)
+            res
+
+    let runPackedSuite () : int =
+        let mutable passed = 0
+        let mutable failed = 0
+        let recordCheck (ok: bool) (label: string) =
+            if ok then
+                passed <- passed + 1
+                Console.writeln $"PACKED:OK:{label}"
+            else
+                failed <- failed + 1
+                Console.writeln $"PACKED:FAIL:{label}"
+
+        // 1. Admitted N=8192 BEHZ RNS: [0, 6, 100] -> [0, 42, 10100] (relin 2-comp + unrelin 3-comp + zero-pad)
+        let prof8192 = BfvNttRnsEval.bfvRnsProfile8192 ()
+        let kgSeed8 = makeSeed32 8192
+        let trioInputs : int array = [ 0; 6; 100 ]
+        let trioActiveLen = 3
+        let mutable trio8192Ok = false
+        let mutable len1Ok = false
+        let mutable lenSm1Ok = false
+        let mutable lenSOk = false
+        let mutable slotOrderNegOk = false
+        let mutable badLenNegOk = false
+        let mutable badInputNegOk = false
+        match BfvNttRnsEval.createPlaintextSlotPlan 8192,
+              BfvNttRns.rnsKeygenInternal prof8192 8192 (View.asReadOnly (View.ofArray kgSeed8)) with
+        | Ok slotPlan, Ok (sk, ek) ->
+            let ctx = BfvNttRns.rnsEncryptionPublicContext ek
+            // Explicit [0, 6, 100] -> [0, 42, 10100] check pinned to exact lane positions 0, 1, 2 (discriminates slot-order & active-length mutations!)
+            let tSliceOk = verifyPackedSlice 8192 slotPlan sk ek ctx trioInputs 0 trioActiveLen 8201 true
+            let tPinnedOk =
+                let ptPin : int array = Array.zeroCreate 8192
+                let sPin = makeSeed32 8299
+                let rPin =
+                    match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray trioInputs)) 0 trioActiveLen (View.ofArray ptPin) with
+                    | Error _ -> false
+                    | Ok () ->
+                        match BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray ptPin)) (View.asReadOnly (View.ofArray sPin)) with
+                        | Error _ -> false
+                        | Ok ct2 ->
+                            match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct2 with
+                            | Error _ -> false
+                            | Ok ctRel ->
+                                let dPoly : int array = Array.zeroCreate 8192
+                                let dSlots : int array = Array.zeroCreate 8192
+                                let ok =
+                                    match BfvNttRns.rnsDecryptCt2Into sk ctRel (View.ofArray dPoly) with
+                                    | Error _ -> false
+                                    | Ok () ->
+                                        match BfvNttRnsEval.decodePackedSlotsInto slotPlan (View.asReadOnly (View.ofArray dPoly)) (View.ofArray dSlots) with
+                                        | Error _ -> false
+                                        | Ok () ->
+                                            let mutable zp = true
+                                            let mutable k = 3
+                                            while k < 8192 && zp do
+                                                if dSlots.[k] <> 0 then zp <- false
+                                                k <- k + 1
+                                            dSlots.[0] = 0 && dSlots.[1] = 42 && dSlots.[2] = 10100 && zp
+                                Octets.zeroize (View.ofArray dPoly)
+                                Octets.zeroize (View.ofArray dSlots)
+                                ok
+                Octets.zeroize (View.ofArray ptPin)
+                Octets.zeroize (View.ofArray sPin)
+                rPin
+            trio8192Ok <- tSliceOk && tPinnedOk
+            len1Ok <- verifyPackedSlice 8192 slotPlan sk ek ctx trioInputs 0 1 8202 false
+            let fullIn = makeBoundedInputs 8192
+            lenSm1Ok <- verifyPackedSlice 8192 slotPlan sk ek ctx fullIn 0 8191 8203 false
+            lenSOk <- verifyPackedSlice 8192 slotPlan sk ek ctx fullIn 0 8192 8204 false
+
+            // Swapped slot-order negative control: [6, 0, 100] must NOT match [0, 42, 10100]
+            let swapped : int array = [ 6; 0; 100 ]
+            let swPt : int array = Array.zeroCreate 8192
+            let swOk =
+                match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray swapped)) 0 3 (View.ofArray swPt) with
+                | Error _ -> false
+                | Ok () ->
+                    let decSw : int array = Array.zeroCreate 8192
+                    let res =
+                        match BfvNttRnsEval.decodePackedSlotsInto slotPlan (View.asReadOnly (View.ofArray swPt)) (View.ofArray decSw) with
+                        | Ok () -> decSw.[0] = 6 && decSw.[1] = 0 && (decSw.[0] <> 0 || decSw.[1] <> 6)
+                        | Error _ -> false
+                    Octets.zeroize (View.ofArray decSw)
+                    res
+            Octets.zeroize (View.ofArray swPt)
+            slotOrderNegOk <- swOk
+
+            // Invalid active length negative controls (activeCount = -1, activeCount = S+1, and offset+count > total)
+            let tmpPt : int array = Array.zeroCreate 8192
+            badLenNegOk <-
+                match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray trioInputs)) 0 (-1) (View.ofArray tmpPt),
+                      BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray fullIn)) 0 8193 (View.ofArray tmpPt),
+                      BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray trioInputs)) 2 3 (View.ofArray tmpPt) with
+                | Error _, Error _, Error _ -> true
+                | _ -> false
+
+            // Out-of-range HelloFHE input (x=101) rejected by packed encoder
+            let badX : int array = [ 0; 6; 101 ]
+            badInputNegOk <-
+                match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray badX)) 0 3 (View.ofArray tmpPt) with
+                | Error _ -> true
+                | Ok () -> false
+            Octets.zeroize (View.ofArray tmpPt)
+
+            BfvNttRns.destroyRnsSecretKey sk
+        | _ -> ()
+        Octets.zeroize (View.ofArray kgSeed8)
+
+        recordCheck trio8192Ok "packed-8192-trio-0-6-100-relin-unrelin-zeropad"
+        recordCheck len1Ok "packed-8192-active-len-1"
+        recordCheck lenSm1Ok "packed-8192-active-len-8191"
+        recordCheck lenSOk "packed-8192-active-len-8192"
+        recordCheck slotOrderNegOk "neg-swapped-slot-order-distinguished"
+        recordCheck badLenNegOk "neg-invalid-active-length-rejected"
+        recordCheck badInputNegOk "neg-out-of-range-packed-input-rejected"
+
+        // 2. Multi-batch split S+1 on N=256 (257 inputs -> 2 batches) and N=8192 (8193 inputs -> 2 batches)
+        recordCheck (verifySplitSPlus1 (BfvNttRnsEval.bfvRnsProfile256 ()) 2570) "packed-256-split-S+1-257"
+        recordCheck (verifySplitSPlus1 prof8192 8193) "packed-8192-split-S+1-8193"
+
+        // 3. Cache-aware L1-tiled NTT vs untiled NTT bit-for-bit parity + non-primitive twiddle rejection
+        let q0 = match BfvNttRnsEval.rnsLimbQPrime 0 with Ok v -> v | Error _ -> 1073692673
+        let mu0 = match BfvNttRnsEval.rnsLimbQMu 0 with Ok v -> v | Error _ -> 536895488
+        let zeta8 = match BfvNttRnsEval.rnsLimbQZeta 8192 0 with Ok v -> v | Error _ -> 0
+        let mutable nttParityOk = false
+        let mutable badTwiddleOk = false
+        let mutable nonCanonNttOk = false
+        match BfvNttRnsEval.createNttPlan 8192 q0 mu0 false zeta8 with
+        | Error _ -> ()
+        | Ok plan ->
+            let a : int array = Array.zeroCreate 8192
+            let b : int array = Array.zeroCreate 8192
+            let mutable i = 0
+            while i < 8192 do
+                a.[i] <- (i * 104729 + 17) % q0
+                b.[i] <- (i * 1299709 + 31) % q0
+                i <- i + 1
+            let outUntiled : int array = Array.zeroCreate 8192
+            let outTiled : int array = Array.zeroCreate 8192
+            nttParityOk <-
+                match BfvNttRnsEval.negacyclicMulNttInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray outUntiled),
+                      BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray outTiled) with
+                | Ok (), Ok () -> arraysEqual outUntiled outTiled
+                | _ -> false
+            badTwiddleOk <-
+                match BfvNttRnsEval.createNttPlan 8192 q0 mu0 false (zeta8 + 1) with
+                | Error _ -> true
+                | Ok _ -> false
+            // Non-canonical input coeff >= q0 rejected
+            a.[0] <- q0
+            nonCanonNttOk <-
+                match BfvNttRnsEval.nttForwardTiledInto plan (View.asReadOnly (View.ofArray a)) (View.ofArray outTiled) with
+                | Error _ -> true
+                | Ok () -> false
+        recordCheck nttParityOk "ntt-8192-tiled-vs-untiled-parity"
+        recordCheck badTwiddleOk "neg-non-primitive-twiddle-rejected"
+        recordCheck nonCanonNttOk "neg-non-canonical-ntt-coeff-rejected"
+
+        Console.writeln $"PACKED_SUMMARY:passed={passed}:failed={failed}"
+        if failed = 0 then 0 else 1
+
+    // Separate benchmark primitives for cryptographic SIMD (packing) vs cache-aware NTT tiling.
+    let runBenchOp (op: string) (iters: int) : int =
+        if iters <= 0 then 2
+        elif op = "scalar-rns8192" || op = "packed-rns8192-relin" then
+            let prof = BfvNttRnsEval.bfvRnsProfile8192 ()
+            let kgSeed = makeSeed32 9001
+            let res =
+                match BfvNttRnsEval.createPlaintextSlotPlan 8192,
+                      BfvNttRns.rnsKeygenInternal prof 9001 (View.asReadOnly (View.ofArray kgSeed)) with
+                | Ok slotPlan, Ok (sk, ek) ->
+                    let ctx = BfvNttRns.rnsEncryptionPublicContext ek
+                    let pt : int array = Array.zeroCreate 8192
+                    let ready =
+                        if op = "scalar-rns8192" then
+                            pt.[0] <- 6
+                            true
+                        else
+                            let ins = makeBoundedInputs 8192
+                            match BfvNttRnsEval.encodeHelloFhePackedSliceInto slotPlan (View.asReadOnly (View.ofArray ins)) 0 8192 (View.ofArray pt) with
+                            | Ok () -> true
+                            | Error _ -> false
+                    let encSeed = makeSeed32 9002
+                    let rc =
+                        if not ready then 2
+                        else
+                            match BfvNttRns.rnsEncryptPublicInternal ek (View.asReadOnly (View.ofArray pt)) (View.asReadOnly (View.ofArray encSeed)) with
+                            | Error _ -> 2
+                            | Ok ct2 ->
+                                let mutable acc = 0
+                                let mutable i = 0
+                                let mutable ok = true
+                                while i < iters && ok do
+                                    if op = "scalar-rns8192" then
+                                        match BfvNttRnsEval.rnsEvalQuadraticUnrelin ctx ct2 with
+                                        | Ok ct3 ->
+                                            let c0 = BfvNttRnsEval.rnsCt3C0Flat ct3
+                                            acc <- acc ^^^ c0.[0]
+                                        | Error _ -> ok <- false
+                                    else
+                                        match BfvNttRnsEval.rnsEvalQuadraticRelinearized ctx ct2 with
+                                        | Ok ctRel ->
+                                            let c0 = BfvNttRnsEval.rnsCt2C0Flat ctRel
+                                            acc <- acc ^^^ c0.[0]
+                                        | Error _ -> ok <- false
+                                    i <- i + 1
+                                if ok then
+                                    let lanesPerEval = if op = "scalar-rns8192" then 1 else 8192
+                                    // Explicit copied bytes per eval: 4 limbs * 8192 * 8B * (3 components unrelin = 786432B; 2 components relin = 524288B)
+                                    let outBytesPerEval = if op = "scalar-rns8192" then 786432 else 524288
+                                    Console.writeln $"BENCH:{op}:iters={iters}:lanes={lanesPerEval}:outBytes={outBytesPerEval}:acc={acc}"
+                                    0
+                                else 1
+                    Octets.zeroize (View.ofArray pt)
+                    Octets.zeroize (View.ofArray encSeed)
+                    BfvNttRns.destroyRnsSecretKey sk
+                    rc
+                | _ -> 2
+            Octets.zeroize (View.ofArray kgSeed)
+            res
+        elif op = "ntt-untiled8192" || op = "ntt-tiled8192" then
+            let q0 = match BfvNttRnsEval.rnsLimbQPrime 0 with Ok v -> v | Error _ -> 1073692673
+            let mu0 = match BfvNttRnsEval.rnsLimbQMu 0 with Ok v -> v | Error _ -> 536895488
+            let zeta8 = match BfvNttRnsEval.rnsLimbQZeta 8192 0 with Ok v -> v | Error _ -> 0
+            match BfvNttRnsEval.createNttPlan 8192 q0 mu0 false zeta8 with
+            | Error _ -> 2
+            | Ok plan ->
+                let a : int array = Array.zeroCreate 8192
+                let b : int array = Array.zeroCreate 8192
+                let out : int array = Array.zeroCreate 8192
+                let mutable j = 0
+                while j < 8192 do
+                    a.[j] <- (j * 104729 + 17) % q0
+                    b.[j] <- (j * 1299709 + 31) % q0
+                    j <- j + 1
+                let mutable acc = 0
+                let mutable i = 0
+                let mutable ok = true
+                while i < iters && ok do
+                    let r =
+                        if op = "ntt-untiled8192" then
+                            BfvNttRnsEval.negacyclicMulNttInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                        else
+                            BfvNttRnsEval.negacyclicMulNttTiledInto plan (View.asReadOnly (View.ofArray a)) (View.asReadOnly (View.ofArray b)) (View.ofArray out)
+                    match r with
+                    | Ok () -> acc <- acc ^^^ out.[0]
+                    | Error _ -> ok <- false
+                    i <- i + 1
+                if ok then
+                    // Output polynomial copy size: 8192 * 8B = 65536B per multiply
+                    Console.writeln $"BENCH:{op}:iters={iters}:lanes=8192:outBytes=65536:acc={acc}"
+                    0
+                else 1
+        else
+            Console.ewriteln "ERR:unknown-bench-op"
+            2

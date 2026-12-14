@@ -44,6 +44,7 @@ type SourceProofReceipt = {
     ArithmeticClefSha256: string
     ExperimentClefSha256: string
     BfvProviderClefSha256: string
+    PackedBatchClefSha256: string
     ProgramClefSha256: string
     CallableInterfaceDigest: string
     MlirSha256: string
@@ -177,7 +178,7 @@ let private copyHelloFheProjectForMutation (repoRoot: string) (dstDir: string) :
     let origFidproj = File.ReadAllText(Path.Combine(repoRoot, "HelloFHE.fidproj"))
     let rewritten = origFidproj.Replace("../Fidelity.Cryptography", cryptoAbs, StringComparison.Ordinal)
     File.WriteAllText(Path.Combine(dstDir, "HelloFHE.fidproj"), rewritten)
-    for rel in [ "src/Arithmetic.clef"; "src/Protocol.clef"; "src/Experiment.clef"; "src/BfvProvider.clef"; "src/Program.clef" ] do
+    for rel in [ "src/Arithmetic.clef"; "src/Protocol.clef"; "src/Experiment.clef"; "src/BfvProvider.clef"; "src/PackedBatch.clef"; "src/Program.clef" ] do
         File.Copy(Path.Combine(repoRoot, rel), Path.Combine(dstDir, rel), true)
 
 let private renderDossierTexts
@@ -189,7 +190,9 @@ let private renderDossierTexts
     (falsifiedRecords: (string * string * string) list)
     (boundaryFixtureCount: int)
     (syncLineCount: int)
-    (faultLineCount: int) : string * string =
+    (faultLineCount: int)
+    (packedCheckCount: int)
+    (benchOpsCount: int) : string * string =
     let condBoundsEntries = clefSummary.OpenEntries |> List.filter (fun e -> e.Kind = "conditional_bounds")
     let externFfiEntries = clefSummary.OpenEntries |> List.filter (fun e -> e.Kind = "extern_ffi")
     let condFnList =
@@ -203,20 +206,28 @@ let private renderDossierTexts
         |> List.filter (fun n -> n <> "<anon>")
         |> List.distinct
         |> fun xs -> String.Join(", ", xs)
+    let externAbis =
+        externFfiEntries
+        |> List.choose (fun e -> e.Abi)
+        |> List.distinct
+        |> fun xs -> if List.isEmpty xs then "none" else String.Join(",", xs)
+    let externRestsOn =
+        externFfiEntries
+        |> List.collect (fun e -> e.RestsOn)
+        |> List.distinct
+        |> fun xs -> if List.isEmpty xs then "none" else String.Join(",", xs)
     let proofKernelSummary =
-        $"verdict={clefSummary.AdmissionVerdict}: {clefSummary.ContractsProved}/{clefSummary.ContractsTotal} declared contracts proved (T2={clefSummary.ContractsT2}, T4={clefSummary.ContractsT4}, refuted={clefSummary.ContractsRefuted}, unsettled={clefSummary.ContractsUnsettled}); {clefSummary.ObligationsStatic}/{clefSummary.ObligationsTotal} obligations static ({clefSummary.ObligationsPending} pending); compiler open[]={clefSummary.OpenEntries.Length} ({condBoundsEntries.Length} conditional_bounds: [{condFnList}]; {externFfiEntries.Length} extern_ffi abi=js_extern incl. [{namedExternFns}] + anon closures, tracked in clef#234)."
+        $"verdict={clefSummary.AdmissionVerdict}: {clefSummary.ContractsProved}/{clefSummary.ContractsTotal} declared contracts proved (T2={clefSummary.ContractsT2}, T4={clefSummary.ContractsT4}, refuted={clefSummary.ContractsRefuted}, unsettled={clefSummary.ContractsUnsettled}); {clefSummary.ObligationsStatic}/{clefSummary.ObligationsTotal} obligations static ({clefSummary.ObligationsPending} pending); compiler open[]={clefSummary.OpenEntries.Length} ({condBoundsEntries.Length} conditional_bounds: [{condFnList}]; {externFfiEntries.Length} extern_ffi abi=[{externAbis}] restsOn=[{externRestsOn}] incl. [{namedExternFns}] + anon closures, tracked in clef#234)."
 
     let openItems = [
         ("OPEN-COMPILER-DOSSIER-ENTRIES",
-         $"Measured clef.dossier.v1 open[] contains {clefSummary.OpenEntries.Length} entries ({condBoundsEntries.Length} conditional_bounds on [{condFnList}]; {externFfiEntries.Length} extern_ffi entries with abi=js_extern / foreign_abi_contract on HelloFHE closures [{namedExternFns}] and anonymous lambdas, tracked as compiler emitter defect clef#234) and {clefSummary.ObligationsPending}/{clefSummary.ObligationsTotal} pending obligations.")
+         $"Measured clef.dossier.v1 open[] contains {clefSummary.OpenEntries.Length} entries ({condBoundsEntries.Length} conditional_bounds on [{condFnList}]; {externFfiEntries.Length} extern_ffi entries with abi=[{externAbis}] / restsOn=[{externRestsOn}] on HelloFHE closures [{namedExternFns}] and anonymous lambdas, tracked as compiler emitter defect clef#234) and {clefSummary.ObligationsPending}/{clefSummary.ObligationsTotal} pending obligations.")
         ("OPEN-BFV-NOISE-BOUND-ROCQ",
          "HelloFheBfv.v proves the unrelinearized 2->3 Square + padded Add algebraic expansion and decode margin over scalar Z (not polynomial ring Z[X]/(X^N+1)), and bfv_unrelin_decode_under_margin takes the reduced phase congruence hypothesis separately from bfv_unrelin_phase_expansion_exact. Worst-case depth-1 noise margin over Z[X]/(X^N+1) for N=8192 is verified via Fidelity.Cryptography BfvScale.evaluateDepth1Profile + BigInteger differential oracle (#65).")
         ("OPEN-EXPERIMENT-LIFECYCLE-ROCQ",
          "Stage-failure cleanup and resource conservation of Experiment.run are verified by live runtime fault injection (--fhe-faults across stages 1..7 + N=8192 Add fault + OOB) and real-source mutation MUT-2-CLEANUP-LEAK; formal Clef-to-Rocq control-flow extraction remains open.")
         ("OPEN-CLUTCH-PRHL-BFV",
          "Probabilistic Ring-LWE IND-CPA / noise-tail coupling proofs target Clutch/Approxis per CRYPTO-ADL-10 (not yet pinned in TOOLCHAIN-MANIFEST).")
-        ("OPEN-HELLOFHE-PACKED-SIMD",
-         "Increment 4-5 packed SIMD batching, relinearization, and cache-aware NTT benchmarks tracked under HelloFHE#5.")
     ]
 
     let restsOnItems = [
@@ -282,6 +293,8 @@ let private renderDossierTexts
     w.WriteNumber("increment1BoundaryFixtures", boundaryFixtureCount)
     w.WriteNumber("increment3SyncBfvRuns", syncLineCount)
     w.WriteNumber("increment3StageFaultControls", faultLineCount)
+    w.WriteNumber("increment45PackedChecks", packedCheckCount)
+    w.WriteNumber("increment45BenchOpsVerified", benchOpsCount)
     w.WriteString("clefAdmissionVerdict", clefSummary.AdmissionVerdict)
     w.WriteNumber("clefObligationsTotal", clefSummary.ObligationsTotal)
     w.WriteNumber("clefObligationsStatic", clefSummary.ObligationsStatic)
@@ -323,6 +336,7 @@ let private renderDossierTexts
     w.WriteString("arithmeticClefSha256", receipt.ArithmeticClefSha256)
     w.WriteString("experimentClefSha256", receipt.ExperimentClefSha256)
     w.WriteString("bfvProviderClefSha256", receipt.BfvProviderClefSha256)
+    w.WriteString("packedBatchClefSha256", receipt.PackedBatchClefSha256)
     w.WriteString("programClefSha256", receipt.ProgramClefSha256)
     w.WriteString("callableInterfaceDigest", receipt.CallableInterfaceDigest)
     w.WriteString("mlirSha256", receipt.MlirSha256)
@@ -350,7 +364,7 @@ let private renderDossierTexts
         let sites = match e.CoveredSites with Some c -> $"{c}" | None -> "?"
         let ro = String.Join("; ", e.RestsOn)
         sb.AppendLine($"- `conditional_bounds` on `{e.FunctionName}` (coveredSites={sites}, restsOn=[{ro}])") |> ignore
-    sb.AppendLine($"- `extern_ffi` (`abi=js_extern`, `restsOn=[foreign_abi_contract]`): {externFfiEntries.Length} entries across named HelloFHE closures `[{namedExternFns}]` and anonymous lambdas (see `clef#234`).") |> ignore
+    sb.AppendLine($"- `extern_ffi` (`abi=[{externAbis}]`, `restsOn=[{externRestsOn}]`): {externFfiEntries.Length} entries across named HelloFHE closures `[{namedExternFns}]` and anonymous lambdas (see `clef#234`).") |> ignore
     sb.AppendLine() |> ignore
     sb.AppendLine("## Falsified (Negative Controls)") |> ignore
     for (id, kind, observed) in falsifiedRecords do
@@ -361,7 +375,8 @@ let private renderDossierTexts
     sb.AppendLine($"- Increment 1 boundary & parser fixtures: `{boundaryFixtureCount}` checks passed") |> ignore
     sb.AppendLine($"- Clef ProofKernel: {proofKernelSummary}") |> ignore
     sb.AppendLine($"- Synchronous BFV runs (`0->0`, `6->42`, `100->10100`, `N=8192` admitted BEHZ RNS & `N=256` scalar, PK & SK): `{syncLineCount}/12` passed with non-identity ciphertexts and exact resource conservation") |> ignore
-    sb.AppendLine($"- Stage-failure cleanup controls (stages 1..7 incl. exit 8 mismatch, N=8192 Add fault, OOB): `{faultLineCount}/9` passed with zero leaked resources") |> ignore
+    sb.AppendLine($"- Stage-failure cleanup controls (stages 1..7 incl. exit 8 mismatch, N=8192 Add fault, OOB): `{faultLineCount}` passed with zero leaked resources") |> ignore
+    sb.AppendLine($"- Increment 4-5 packed SIMD (`[0,6,100]`, active lengths `1/3/S-1/S`, split `S+1`, zero-pad, relin vs unrelin, L1-tiled vs untiled NTT, negative controls): `{packedCheckCount}` passed; `{benchOpsCount}` separate packing/tiling benchmark primitives verified") |> ignore
     sb.AppendLine() |> ignore
     sb.AppendLine("## Guarantees") |> ignore
     sb.AppendLine($"- Clef ProofKernel: {proofKernelSummary}") |> ignore
@@ -384,6 +399,7 @@ let private renderDossierTexts
     sb.AppendLine($"- `src/Arithmetic.clef` SHA-256: `{receipt.ArithmeticClefSha256}`") |> ignore
     sb.AppendLine($"- `src/Experiment.clef` SHA-256: `{receipt.ExperimentClefSha256}`") |> ignore
     sb.AppendLine($"- `src/BfvProvider.clef` SHA-256: `{receipt.BfvProviderClefSha256}`") |> ignore
+    sb.AppendLine($"- `src/PackedBatch.clef` SHA-256: `{receipt.PackedBatchClefSha256}`") |> ignore
     sb.AppendLine($"- `src/Program.clef` SHA-256: `{receipt.ProgramClefSha256}`") |> ignore
     sb.AppendLine($"- `callableInterfaceDigest`: `{receipt.CallableInterfaceDigest}`") |> ignore
     sb.AppendLine($"- Single-compile MLIR SHA-256: `{receipt.MlirSha256}`") |> ignore
@@ -551,6 +567,8 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
             let mutable boundaryFixtureCount = 0
             let mutable syncCount = 0
             let mutable faultCount = 0
+            let mutable packedCheckCount = 0
+            let mutable benchOpsCount = 0
             if File.Exists(binaryPath) then
                 match checkBoundaryOutputs binaryPath repoRoot with
                 | Ok details ->
@@ -600,6 +618,118 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
                     record okFault "Increment 3 stage-failure cleanup controls" $"{faultCount}/9 stage faults (incl. exit 8 mismatch & N=8192 Add fault) retired all partial resources"
                     if okFault then
                         falsified.Add(("FAULT-STAGES-1..7+RNS8192+OOB", "StageFailureCleanup", "All 7 injected stage failures (exit 3,4,5,6,6,7,8), N=8192 Add fault (exit 6), and OOB input (exit 2) retired all clients/evaluators/ciphertexts and zeroized secret key."))
+
+                // 7b. Increment 4-5 packed SIMD batching ([0,6,100], 1/3/S-1/S, split S+1, zero-pad, relin vs unrelin, L1-tiled vs untiled NTT)
+                match runProcess binaryPath repoRoot [ "--fhe-packed" ] 240_000 None with
+                | Error err -> record false "Increment 4-5 --fhe-packed" err
+                | Ok r when r.TimedOut -> record false "Increment 4-5 --fhe-packed" "timed out"
+                | Ok r ->
+                    let lines = r.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.Trim())
+                    let okCount = lines |> Array.filter (fun l -> l.StartsWith("PACKED:OK:", StringComparison.Ordinal)) |> Array.length
+                    let failCount = lines |> Array.filter (fun l -> l.StartsWith("PACKED:FAIL:", StringComparison.Ordinal)) |> Array.length
+                    let hasSummary = lines |> Array.exists (fun l -> l = "PACKED_SUMMARY:passed=12:failed=0")
+                    let packedOk = r.ExitCode = 0 && okCount = 12 && failCount = 0 && hasSummary
+                    packedCheckCount <- if packedOk then okCount else 0
+                    record packedOk "Increment 4-5 --fhe-packed (SIMD [0,6,100], 1/3/S-1/S, S+1, zero-pad, relin, tiled NTT)" $"{okCount}/12 packed checks passed (failed={failCount})"
+
+                // 7c. Separate Cryptographic-SIMD (packing) vs Cache-Aware NTT Tiling benchmarks (median, p95, throughput/lane, peak live bytes, copied bytes)
+                let runTimedBench (opName: string) (iters: int) : Result<float * int64 * string, string> =
+                    let psi = ProcessStartInfo()
+                    psi.FileName <- binaryPath
+                    psi.WorkingDirectory <- repoRoot
+                    psi.RedirectStandardOutput <- true
+                    psi.RedirectStandardError <- true
+                    psi.UseShellExecute <- false
+                    psi.CreateNoWindow <- true
+                    psi.ArgumentList.Add("--bench")
+                    psi.ArgumentList.Add(opName)
+                    psi.ArgumentList.Add($"{iters}")
+                    try
+                        let sw = Stopwatch.StartNew()
+                        match Process.Start(psi) with
+                        | null -> Error $"Failed to start benchmark '{opName}'."
+                        | proc ->
+                            use proc = proc
+                            let outTask = proc.StandardOutput.ReadToEndAsync()
+                            let errTask = proc.StandardError.ReadToEndAsync()
+                            let mutable peakBytes = 0L
+                            let sampleVmHwm () =
+                                try
+                                    let statusPath = $"/proc/{proc.Id}/status"
+                                    if File.Exists(statusPath) then
+                                        for line in File.ReadLines(statusPath) do
+                                            if line.StartsWith("VmHWM:", StringComparison.Ordinal) || line.StartsWith("VmRSS:", StringComparison.Ordinal) then
+                                                let toks = line.Split([| ' '; '\t' |], StringSplitOptions.RemoveEmptyEntries)
+                                                if toks.Length >= 2 then
+                                                    let mutable kb = 0L
+                                                    if Int64.TryParse(toks.[1], &kb) then
+                                                        let b = kb * 1024L
+                                                        if b > peakBytes then peakBytes <- b
+                                with _ -> ()
+                            while not (proc.WaitForExit(2)) do
+                                sampleVmHwm ()
+                                if sw.ElapsedMilliseconds > 180_000L then
+                                    try proc.Kill(true) with _ -> ()
+                            sampleVmHwm ()
+                            sw.Stop()
+                            if proc.ExitCode <> 0 then
+                                Error $"{opName} failed (exit={proc.ExitCode}): {errTask.Result}{outTask.Result}"
+                            else
+                                Ok (sw.Elapsed.TotalMilliseconds / float iters, peakBytes, outTask.Result)
+                    with ex ->
+                        Error $"Benchmark '{opName}' exception: {ex.Message}"
+
+                let measureBench (opName: string) (iters: int) (trials: int) : Result<float * float * float * int64 * int64 * string, string> =
+                    let samplesMs = ResizeArray<float>()
+                    let mutable peakRssBytes = 0L
+                    let mutable outBytesPerEval = 0L
+                    let mutable lanesPerEval = 0L
+                    let mutable accTag = ""
+                    let mutable errOpt : string option = None
+                    for _ = 1 to trials do
+                        if errOpt.IsNone then
+                            match runTimedBench opName iters with
+                            | Error err -> errOpt <- Some err
+                            | Ok (msPerIter, rssB, stdOut) ->
+                                if rssB > peakRssBytes then peakRssBytes <- rssB
+                                let benchLine =
+                                    stdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                                    |> Array.tryFind (fun l -> l.StartsWith($"BENCH:{opName}:", StringComparison.Ordinal))
+                                match benchLine with
+                                | None -> errOpt <- Some $"{opName} missing BENCH output line"
+                                | Some bl ->
+                                    let parts = bl.Split(':')
+                                    for p in parts do
+                                        if p.StartsWith("lanes=", StringComparison.Ordinal) then lanesPerEval <- Int64.Parse(p.Substring(6))
+                                        elif p.StartsWith("outBytes=", StringComparison.Ordinal) then outBytesPerEval <- Int64.Parse(p.Substring(9))
+                                        elif p.StartsWith("acc=", StringComparison.Ordinal) then accTag <- p.Substring(4)
+                                    samplesMs.Add(msPerIter)
+                    match errOpt with
+                    | Some err -> Error err
+                    | None ->
+                        let sorted = samplesMs.ToArray() |> Array.sort
+                        let med = sorted.[sorted.Length / 2]
+                        let p95Idx = min (sorted.Length - 1) (int (Math.Ceiling(0.95 * float sorted.Length)) - 1)
+                        let p95 = sorted.[max 0 p95Idx]
+                        let lanesPerSec = if med > 0.0 then (float lanesPerEval) / (med / 1000.0) else 0.0
+                        Ok (med, p95, lanesPerSec, peakRssBytes, outBytesPerEval, accTag)
+
+                match measureBench "scalar-rns8192" 2 5,
+                      measureBench "packed-rns8192-relin" 2 5,
+                      measureBench "ntt-untiled8192" 20 5,
+                      measureBench "ntt-tiled8192" 20 5 with
+                | Ok (scMed, scP95, scLps, scRss, scCp, _),
+                  Ok (pkMed, pkP95, pkLps, pkRss, pkCp, _),
+                  Ok (unMed, unP95, unLps, unRss, unCp, unAcc),
+                  Ok (tiMed, tiP95, tiLps, tiRss, tiCp, tiAcc) ->
+                    let packGain = if scLps > 0.0 then pkLps / scLps else 0.0
+                    let tileRatio = if tiMed > 0.0 then unMed / tiMed else 0.0
+                    let benchOk = packGain > 1000.0 && unAcc = tiAcc && pkRss > 0L && tiRss > 0L
+                    benchOpsCount <- if benchOk then 4 else 0
+                    record benchOk "Increment 5 separate packing vs cache-tiling benchmarks" (
+                        $"PACKING_SIMD: scalar(1 lane) med={scMed:F2}ms p95={scP95:F2}ms thr={scLps:F1} lanes/s rss={scRss}B copied={scCp}B vs packed(8192 lanes,relin) med={pkMed:F2}ms p95={pkP95:F2}ms thr={pkLps:F0} lanes/s rss={pkRss}B copied={pkCp}B (packingGain={packGain:F1}x/lane) | CACHE_TILING_NTT8192: untiled med={unMed:F3}ms p95={unP95:F3}ms thr={unLps:F0} lanes/s rss={unRss}B copied={unCp}B vs L1-tiled med={tiMed:F3}ms p95={tiP95:F3}ms thr={tiLps:F0} lanes/s rss={tiRss}B copied={tiCp}B (ratio={tileRatio:F2}x, accMatch={unAcc = tiAcc})")
+                | r1, r2, r3, r4 ->
+                    record false "Increment 5 separate packing vs cache-tiling benchmarks" $"Bench failure: {r1} | {r2} | {r3} | {r4}"
 
             // 8. Zero-axiom Rocq 9.3.0 + rocqchk -norec + FSharp.Data.Rocq
             let rocqDir = Path.Combine(repoRoot, "proofs/rocq")
@@ -711,12 +841,39 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
                 | Ok r -> record false "MUT-2-CLEANUP-LEAK" $"Mutated binary failed to build: {r.StdErr}{r.StdOut}"
                 | Error err -> record false "MUT-2-CLEANUP-LEAK" err
 
+            // MUT-4A/B/C: Real-source packed SIMD / NTT mutation controls on src/PackedBatch.clef!
+            let runPackedMut (mutName: string) (category: string) (oldText: string) (newText: string) (expectedFailTag: string) =
+                let mutDir = Path.Combine(tempDir, mutName)
+                copyHelloFheProjectForMutation repoRoot mutDir
+                let p = Path.Combine(mutDir, "src/PackedBatch.clef")
+                let src = File.ReadAllText(p)
+                if not (src.Contains(oldText, StringComparison.Ordinal)) then
+                    record false mutName $"Target snippet not found in real src/PackedBatch.clef"
+                else
+                    File.WriteAllText(p, src.Replace(oldText, newText, StringComparison.Ordinal))
+                    let mutBin = Path.Combine(mutDir, "mut-packed-bin")
+                    match runProcess clefBin mutDir [ "compile"; "HelloFHE.fidproj"; "--no-cache"; "-o"; mutBin ] 180_000 None with
+                    | Ok r when r.ExitCode = 0 && File.Exists(mutBin) ->
+                        match runProcess mutBin mutDir [ "--fhe-packed" ] 240_000 None with
+                        | Ok pr ->
+                            let caught = pr.ExitCode <> 0 && pr.StdOut.Contains(expectedFailTag, StringComparison.Ordinal)
+                            record caught mutName $"exit={pr.ExitCode}, caught '{expectedFailTag}'={caught}"
+                            if caught then falsified.Add((mutName, category, $"Mutating real src/PackedBatch.clef caught with exit={pr.ExitCode} and '{expectedFailTag}'."))
+                        | Error err -> record false mutName err
+                    | Ok r -> record false mutName $"Mutated binary failed to build: {r.StdErr}{r.StdOut}"
+                    | Error err -> record false mutName err
+
+            runPackedMut "MUT-4A-SLOT-ORDER" "PackedSlotOrderMutation" "let trioInputs : int array = [ 0; 6; 100 ]" "let trioInputs : int array = [ 6; 0; 100 ]" "PACKED:FAIL:packed-8192-trio-0-6-100-relin-unrelin-zeropad"
+            runPackedMut "MUT-4B-ACTIVE-LENGTH" "PackedActiveLengthMutation" "let trioActiveLen = 3" "let trioActiveLen = 2" "PACKED:FAIL:packed-8192-trio-0-6-100-relin-unrelin-zeropad"
+            runPackedMut "MUT-4C-TWIDDLE" "NttTwiddleMutation" "match BfvNttRnsEval.createNttPlan 8192 q0 mu0 false zeta8 with" "match BfvNttRnsEval.createNttPlan 8192 q0 mu0 false (zeta8 + 1) with" "PACKED:FAIL:ntt-8192-tiled-vs-untiled-parity"
+
             // 10. File-level dossier & Rocq .glob negative controls (MUT-3A/B/C) exercised through the exact positive reconciler!
             let liveReceipt : SourceProofReceipt = {
                 FidelityCryptographyHeadSha = cryptoHeadSha
                 ArithmeticClefSha256 = sha256File (Path.Combine(repoRoot, "src/Arithmetic.clef"))
                 ExperimentClefSha256 = sha256File (Path.Combine(repoRoot, "src/Experiment.clef"))
                 BfvProviderClefSha256 = sha256File (Path.Combine(repoRoot, "src/BfvProvider.clef"))
+                PackedBatchClefSha256 = sha256File (Path.Combine(repoRoot, "src/PackedBatch.clef"))
                 ProgramClefSha256 = sha256File (Path.Combine(repoRoot, "src/Program.clef"))
                 CallableInterfaceDigest = clefSummary.CallableInterfaceDigest
                 MlirSha256 = mlirSha
@@ -758,6 +915,8 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
                     boundaryFixtureCount
                     syncCount
                     faultCount
+                    packedCheckCount
+                    benchOpsCount
             let goodJson = Path.Combine(mutDossierDir, "good.json")
             let goodMd = Path.Combine(mutDossierDir, "good.md")
             let badJson = Path.Combine(mutDossierDir, "bad.json")
@@ -792,6 +951,8 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
                     boundaryFixtureCount
                     syncCount
                     faultCount
+                    packedCheckCount
+                    benchOpsCount
 
             // 11. Fail-closed rebind (REFUSES if failed > 0!) OR byte-for-byte positive reconciliation of BOTH .json and .md!
             let committedJsonPath = Path.Combine(repoRoot, "proofs/dossiers/hellofhe-bfv-dossier.json")
@@ -803,16 +964,16 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
                     Directory.CreateDirectory(Path.Combine(repoRoot, "proofs/dossiers")) |> ignore
                     File.WriteAllText(committedJsonPath, renderedJson)
                     File.WriteAllText(committedMdPath, renderedMd)
-                    record true "Dossier rebind (--rebind-dossier)" "Wrote proofs/dossiers/hellofhe-bfv-dossier.{json,md} with 11 pinned digests (failed=0)."
+                    record true "Dossier rebind (--rebind-dossier)" "Wrote proofs/dossiers/hellofhe-bfv-dossier.{json,md} with 12 pinned digests (failed=0)."
             else
                 match reconcileCommittedDossierFiles committedJsonPath committedMdPath renderedJson renderedMd with
-                | Ok () -> record true "Dossier reconciliation (positive fail-closed)" "Committed hellofhe-bfv-dossier.json and .md matched freshly rendered output byte-for-byte (11 digests + full body)."
+                | Ok () -> record true "Dossier reconciliation (positive fail-closed)" "Committed hellofhe-bfv-dossier.json and .md matched freshly rendered output byte-for-byte (12 digests + full body)."
                 | Error err -> record false "Dossier reconciliation (positive fail-closed)" err
         finally
             try Directory.Delete(tempDir, true) with _ -> ()
 
         let statusTag = if failed = 0 then "PASS" else "FAIL"
-        Console.WriteLine($"[{statusTag}] HelloFHE Increments 1 & 3 (Clear Reference + Synchronous BFV + Tier 1-4 Dossier): passed={passed}, failed={failed}")
+        Console.WriteLine($"[{statusTag}] HelloFHE Increments 1, 3, 4 & 5 (Clear Reference + Synchronous BFV + Packed SIMD/NTT + Tier 1-4 Dossier): passed={passed}, failed={failed}")
         for n in notes do
             Console.WriteLine($"  - {n}")
         if failed = 0 then 0 else 1

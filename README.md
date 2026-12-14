@@ -14,7 +14,8 @@ The source defines the checked clear reference, the synchronous first-party BFV 
 | [src/Protocol.clef](src/Protocol.clef) | Local client/evaluator call surfaces (`FHE-ADL-S03`) and message boundary shapes |
 | [src/Experiment.clef](src/Experiment.clef) | Synchronous encrypted flow and resource retirement |
 | [src/BfvProvider.clef](src/BfvProvider.clef) | First-party `Fidelity.Cryptography.Fhe` BFV provider (admitted `N=8192` BEHZ RNS + `N=256` scalar) |
-| [src/Program.clef](src/Program.clef) | Checked CLI entry point (`--check-boundaries`, `--eval <int>`, `--fhe-sync`, `--fhe-faults`, default `6 -> 42`) |
+| [src/PackedBatch.clef](src/PackedBatch.clef) | Increment 4-5 packed SIMD batching (`[0,6,100]`, `1/3/S-1/S/S+1`), relinearization, and L1-tiled NTT benchmarks |
+| [src/Program.clef](src/Program.clef) | Checked CLI entry point (`--check-boundaries`, `--eval <int>`, `--fhe-sync`, `--fhe-faults`, `--fhe-packed`, `--bench`, default `6 -> 42`) |
 | [HelloFHE.fidproj](HelloFHE.fidproj) | Executable project manifest and ordered source files |
 | [proofs/rocq/HelloFheBfv.v](proofs/rocq/HelloFheBfv.v) | Zero-axiom Rocq 9.3.0 proof auditor (bounds, degree-2 BFV algebra, lifecycle conservation) |
 | [proofs/dossiers/hellofhe-bfv-dossier.md](proofs/dossiers/hellofhe-bfv-dossier.md) | Reconciled Substantiation Dossier (`Open`, `Falsified`, `Checks`, `Guarantees`, `RestsOn`, `CORRESPONDENCE`) |
