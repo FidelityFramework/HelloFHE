@@ -1,0 +1,450 @@
+{
+  "schema": "hellofhe.substantiation-dossier.v1",
+  "project": "HelloFHE",
+  "compiler": "clef 0.5.0-selfhost (pure-Clef native toolchain, zero-.NET)",
+  "targetElf": "Class:                             ELF64 | OS/ABI:                            UNIX - System V | Machine:                           Advanced Micro Devices X86-64",
+  "open": [
+    {
+      "id": "OPEN-COMPILER-DOSSIER-ENTRIES",
+      "description": "Measured clef.dossier.v1 open[] contains 40 entries (8 conditional_bounds on [readWord, readWordBE, writeWordBE, finalizeState, loadU32Le, readLe32, bigSignedAccum, sampleUniformMod30Poly]; 32 extern_ffi entries with abi=js_extern / foreign_abi_contract on HelloFHE closures [finish, finishInput] and anonymous lambdas, tracked as compiler emitter defect clef#234) and 785/1687 pending obligations."
+    },
+    {
+      "id": "OPEN-BFV-NOISE-BOUND-ROCQ",
+      "description": "HelloFheBfv.v proves the unrelinearized 2-\u003E3 Square \u002B padded Add algebraic expansion and decode margin over scalar Z (not polynomial ring Z[X]/(X^N\u002B1)), and bfv_unrelin_decode_under_margin takes the reduced phase congruence hypothesis separately from bfv_unrelin_phase_expansion_exact. Worst-case depth-1 noise margin over Z[X]/(X^N\u002B1) for N=8192 is verified via Fidelity.Cryptography BfvScale.evaluateDepth1Profile \u002B BigInteger differential oracle (#65)."
+    },
+    {
+      "id": "OPEN-EXPERIMENT-LIFECYCLE-ROCQ",
+      "description": "Stage-failure cleanup and resource conservation of Experiment.run are verified by live runtime fault injection (--fhe-faults across stages 1..7 \u002B N=8192 Add fault \u002B OOB) and real-source mutation MUT-2-CLEANUP-LEAK; formal Clef-to-Rocq control-flow extraction remains open."
+    },
+    {
+      "id": "OPEN-CLUTCH-PRHL-BFV",
+      "description": "Probabilistic Ring-LWE IND-CPA / noise-tail coupling proofs target Clutch/Approxis per CRYPTO-ADL-10 (not yet pinned in TOOLCHAIN-MANIFEST)."
+    },
+    {
+      "id": "OPEN-HELLOFHE-PACKED-SIMD",
+      "description": "Increment 4-5 packed SIMD batching, relinearization, and cache-aware NTT benchmarks tracked under HelloFHE#5."
+    }
+  ],
+  "compilerOpenEntries": [
+    {
+      "kind": "conditional_bounds",
+      "function": "readWord",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= offset",
+        "offset \u002B 3 \u003C input.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "readWordBE",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= off",
+        "off \u002B 3 \u003C buf.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "writeWordBE",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= off",
+        "off \u002B 3 \u003C dst.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "finalizeState",
+      "coveredSites": 1,
+      "restsOn": [
+        "0 \u003C= pos",
+        "pos \u003C block.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "loadU32Le",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= off",
+        "off \u002B 3 \u003C src.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "readLe32",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= off",
+        "off \u002B 3 \u003C buf.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "bigSignedAccum",
+      "coveredSites": 4,
+      "restsOn": [
+        "0 \u003C= slot",
+        "slot \u003C accSigns.Length"
+      ]
+    },
+    {
+      "kind": "conditional_bounds",
+      "function": "sampleUniformMod30Poly",
+      "coveredSites": 1,
+      "restsOn": [
+        "0 \u003C= dstOff",
+        "dstOff \u002B n \u003C= dstFlat.Length"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finish",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finishInput",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finish",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finishInput",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finish",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "finishInput",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    },
+    {
+      "kind": "extern_ffi",
+      "function": "\u003Canon\u003E",
+      "abi": "js_extern",
+      "restsOn": [
+        "foreign_abi_contract"
+      ]
+    }
+  ],
+  "falsified": [
+    {
+      "id": "FAULT-STAGES-1..7\u002BRNS8192\u002BOOB",
+      "kind": "StageFailureCleanup",
+      "observed": "All 7 injected stage failures (exit 3,4,5,6,6,7,8), N=8192 Add fault (exit 6), and OOB input (exit 2) retired all clients/evaluators/ciphertexts and zeroized secret key."
+    },
+    {
+      "id": "MUT-1A-UPPER-GUARD",
+      "kind": "RangeGuardMutation",
+      "observed": "Rejected by Clef ProofKernel with CCS8483 [PreconditionUnsettled]."
+    },
+    {
+      "id": "MUT-1B-LOWER-GUARD",
+      "kind": "RangeGuardMutation",
+      "observed": "Rejected by Clef ProofKernel with CCS8483 [PreconditionUnsettled]."
+    },
+    {
+      "id": "MUT-2-CLEANUP-LEAK",
+      "kind": "StageCleanupLeak",
+      "observed": "Removing \u0060release squared\u0060 on Add failure in src/Arithmetic.clef caught with cts=2/1, conserved=0."
+    },
+    {
+      "id": "MUT-3-DOSSIER-AND-GLOB",
+      "kind": "EvidenceBindingPerturbation",
+      "observed": "Missing dossier refused fail-closed; edited dossier JSON/Markdown rejected byte-for-byte by reconcileCommittedDossierFiles; modified .v vs .glob flagged GlobStaleForSource by FSharp.Data.Rocq."
+    }
+  ],
+  "checks": {
+    "increment1BoundaryFixtures": 7,
+    "increment3SyncBfvRuns": 12,
+    "increment3StageFaultControls": 9,
+    "clefAdmissionVerdict": "admitted_with_open_assumptions",
+    "clefObligationsTotal": 1687,
+    "clefObligationsStatic": 902,
+    "clefObligationsPending": 785,
+    "clefContractsTotal": 104,
+    "clefContractsProved": 104,
+    "clefContractsT2": 88,
+    "clefContractsT4": 16,
+    "clefContractsRefuted": 0,
+    "clefContractsUnsettled": 0,
+    "clefOpenEntryCount": 40
+  },
+  "guarantees": {
+    "tier1And2ClefProofKernel": "verdict=admitted_with_open_assumptions: 104/104 declared contracts proved (T2=88, T4=16, refuted=0, unsettled=0); 902/1687 obligations static (785 pending); compiler open[]=40 (8 conditional_bounds: [readWord, readWordBE, writeWordBE, finalizeState, loadU32Le, readLe32, bigSignedAccum, sampleUniformMod30Poly]; 32 extern_ffi abi=js_extern incl. [finish, finishInput] \u002B anon closures, tracked in clef#234).",
+    "tier3And4RocqTheorems": [
+      "arithmetic_admitted_bounds",
+      "arithmetic_fixtures_exact",
+      "bfv_hello_fhe_t65537_admits_all_outputs",
+      "bfv_decode_margin_exact",
+      "bfv_unrelin_square_add_phase_identity",
+      "bfv_unrelin_phase_expansion_exact",
+      "bfv_unrelin_decode_under_margin"
+    ],
+    "rocqAxioms": "Closed under the global context (0 axioms, 0 Admitted, rocqchk -norec passed)"
+  },
+  "restsOn": [
+    "Ring-LWE hardness for N=8192, Q=120-bit 4-limb BEHZ RNS (L=120 \u003C= 214, Bossuat et al. CIC 1(4):26 / IACR 2024/463 Table 5.2 classical 128-bit, ternary secret, sigma=3.19).",
+    "Fidelity.Cryptography first-party BFV scalar \u0026 RNS BigInteger differential and ELF constant-time decrypt gates (Fidelity.Cryptography#24, #25, #65).",
+    "Deterministic test-seed isolation (*Internal entrypoints used for synchronous test harness; production custody uses *WithRandom per CRYPTO-ADL-04).",
+    "Target x86-64 constant-time instruction execution contract for masked CT decrypt."
+  ],
+  "correspondence": [
+    {
+      "clefSymbol": "HelloFHE.Arithmetic.calculate / calculateAdmitted",
+      "tier2AndRuntimeEvidence": "Clef ProofKernel require/ensure/prove [0,100]-\u003E[0,10100] \u002B real-source mutations MUT-1A/MUT-1B (CCS8483)",
+      "rocqTheorems": "arithmetic_admitted_bounds, arithmetic_fixtures_exact, bfv_hello_fhe_t65537_admits_all_outputs"
+    },
+    {
+      "clefSymbol": "Fidelity.Cryptography.Fhe.BfvEval / BfvNttRnsEval unrelinearized 2-\u003E3 Square \u002B padded Add \u002B CT 3-comp Decrypt",
+      "tier2AndRuntimeEvidence": "Synchronous 0-\u003E0, 6-\u003E42, 100-\u003E10100 (N=8192 BEHZ RNS \u0026 N=256 scalar, PK \u0026 SK modes) with non-identity ciphertext witness",
+      "rocqTheorems": "Scalar-Z algebraic lemmas: bfv_decode_margin_exact, bfv_unrelin_square_add_phase_identity, bfv_unrelin_phase_expansion_exact, bfv_unrelin_decode_under_margin (polynomial-ring noise bound in OPEN-BFV-NOISE-BOUND-ROCQ)"
+    },
+    {
+      "clefSymbol": "HelloFHE.Experiment.run / HelloFHE.BfvProvider stage-failure resource retirement",
+      "tier2AndRuntimeEvidence": "Executed runtime fault controls (--fhe-faults: stages 1..7 incl. exit 8 mismatch, N=8192 Add fault, OOB) \u002B real-source mutation MUT-2-CLEANUP-LEAK",
+      "rocqTheorems": "None (runtime \u002B mutation verified; formal Clef-to-Rocq extraction in OPEN-EXPERIMENT-LIFECYCLE-ROCQ; compiler extern_ffi closure entries in OPEN-COMPILER-DOSSIER-ENTRIES)"
+    }
+  ],
+  "sourceProofReceipt": {
+    "fidelityCryptographyHeadSha": "c39831626628091458bb4628930f8d201cd4a546",
+    "arithmeticClefSha256": "d15409754d24c79cd3545e73d04902e9b2d1b96fa6a9ececbf59f54a996369e1",
+    "experimentClefSha256": "8ee59daf963bf90f1ae2c2ad6d8e471c2f664c06e958e1efbb2e9c921ec5bee1",
+    "bfvProviderClefSha256": "11d32600feeef8e93a0d835e23e01043ad08d0b7bb006931a94619de3a10efd1",
+    "programClefSha256": "0f46c92070a42fb9d0ffce8188c14ad486c5b6d337ba3d229c8009107f0b637a",
+    "callableInterfaceDigest": "5fe8272d7019bc82",
+    "mlirSha256": "a237b84220ef3783d48afb6ed692726312b6cab073d6211fc65ba1daa0b5b061",
+    "elfBinarySha256": "0bf697b2920e668781f79b8442c8e0d4f555ec0c81a00a73607f468877f6fd57",
+    "rocqSourceSha256": "58cdd613bb3f6c28885e406dde58bea288306e6422beae3bba0420209382266f",
+    "rocqSourceMd5": "06249ca2dd548c69d07a7c5fb53de50c",
+    "rocqGlobMd5": "3f240900da4f06f5d2cdd6ada9e7e4e7"
+  }
+}

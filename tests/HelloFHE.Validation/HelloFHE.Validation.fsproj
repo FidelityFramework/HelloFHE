@@ -7,6 +7,9 @@
     <RestorePackagesWithLockFile>false</RestorePackagesWithLockFile>
   </PropertyGroup>
   <ItemGroup>
+    <ProjectReference Include="../../../FSharp.Data.Rocq/src/FSharp.Data.Rocq/FSharp.Data.Rocq.fsproj" />
+  </ItemGroup>
+  <ItemGroup>
     <Compile Include="Program.fs" />
   </ItemGroup>
 </Project>

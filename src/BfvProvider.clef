@@ -1,0 +1,324 @@
+///{ First-party Fidelity.Cryptography BFV Provider for HelloFHE Increment 3 (#4, Fidelity.Cryptography#25).
+     Connects HelloFHE.Experiment.run (ClientCalls + EvaluatorCalls) to:
+       1. Admitted N=8192, t=65537 4-limb BEHZ RNS profile (BfvNttRnsEval.bfvRnsProfile8192, L=120b <= 214,
+          FHE-ADL-01 / CRYPTO-ADL-13) with unrelinearized 2->3 Square + padded Add + CT 3-comp Decrypt.
+       2. Scalar N=256 54-bit BFV verification profile (BfvEval.bfvScalarProfile256, FHE-ADL-S02).
+     Enforces FHE-ADL-S03 (evaluator holds only public context, zero secret key / decrypt binding),
+     supports BOTH Public-Key and Secret-Key encryption modes, deterministic secret zeroization,
+     ciphertext non-identity checks, and stage-failure injection for cleanup negative controls.
+}///
+module HelloFHE.BfvProvider
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvEval
+open Fidelity.Cryptography.Fhe.Bfv
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Fhe.BfvNttRns
+open HelloFHE.Protocol
+open HelloFHE.Experiment
+
+type BfvRunSummary = {
+    ExitCode: int
+    ClientsCreated: int
+    ClientsReleased: int
+    EvalsCreated: int
+    EvalsReleased: int
+    CtsCreated: int
+    CtsReleased: int
+    SecretKeyDestroyed: bool
+    NonIdentityCiphertextObserved: bool
+    AllResourcesConserved: bool
+}
+
+signature
+    val runRns8192Sync (usePublicKey: bool) (seedTag: int) (failStage: int) (input: int) : BfvRunSummary
+    val runScalar256Sync (usePublicKey: bool) (seedTag: int) (failStage: int) (input: int) : BfvRunSummary
+end
+
+module BfvProvider =
+    type RnsClientState = {
+        Profile: BfvRnsProfile
+        Sk: BfvRnsSecretKey
+        Ek: BfvRnsEncryptionKey
+        UsePublicKey: bool
+        SeedTag: int
+    }
+
+    type RnsCiphertextCarrier =
+        | RnsCt2 of BfvRnsCiphertext2
+        | RnsCt3 of BfvRnsCiphertext3
+
+    type ScalarClientState = {
+        Profile: BfvScalarProfile
+        Sk: BfvSecretKey
+        Ek: BfvEncryptionKey
+        UsePublicKey: bool
+        SeedTag: int
+    }
+
+    type ScalarCiphertextCarrier =
+        | ScalarCt2 of BfvCiphertext2
+        | ScalarCt3 of BfvCiphertext3
+
+    let makeSeed32 (tag: int) : int array =
+        let s : int array = Array.zeroCreate 32
+        let mutable i = 0
+        while i < 32 do
+            s.[i] <- ((tag * 53 + i * 29 + 7) &&& 255)
+            i <- i + 1
+        s
+
+    // Non-identity ciphertext witness: real BFV ciphertext c0/c1 must not trivially equal plaintext x
+    // and must carry non-zero mask coefficients across c1 (proving zero placeholder encryption).
+    let checkCiphertextNonIdentity (c0: ReadOnlyView<int>) (c1: ReadOnlyView<int>) (inputX: int) : bool =
+        let len0 = View.length c0
+        let len1 = View.length c1
+        if len0 < 8 || len1 < 8 then false
+        else
+            let mutable c1NonZero = 0
+            let mutable c0Differs = false
+            let mutable i = 0
+            let sampleN = if len0 < 64 then len0 else 64
+            while i < sampleN do
+                if c1.[i] <> 0 then c1NonZero <- c1NonZero + 1
+                if i > 0 && c0.[i] <> 0 then c0Differs <- true
+                i <- i + 1
+            c1NonZero >= 4 && c0Differs && (c0.[0] <> inputX)
+
+    // Synchronous HelloFHE.Experiment.run over admitted N=8192, t=65537 4-limb BEHZ RNS (FHE-ADL-01 / S02 / S03).
+    // failStage: 0=normal, 1=Create, 2=CreateEvaluator, 3=Encrypt, 4=Square, 5=Add, 6=Decrypt.
+    let runRns8192Sync (usePublicKey: bool) (seedTag: int) (failStage: int) (input: int) : BfvRunSummary =
+        // counters: [0]=clientsCreated, [1]=clientsReleased, [2]=evalsCreated, [3]=evalsReleased,
+        //           [4]=ctsCreated, [5]=ctsReleased, [6]=skDestroyed(0/1), [7]=nonIdentity(0/1)
+        let counters : int array = Array.zeroCreate 8
+        let profile = BfvNttRnsEval.bfvRnsProfile8192 ()
+
+        let clientCalls : ClientCalls<RnsClientState, BfvRnsPublicContext, RnsCiphertextCarrier, BfvError> =
+            { Create =
+                fun () ->
+                    if failStage = 1 then Error InvalidBfvParameters
+                    else
+                        let kgSeed = makeSeed32 seedTag
+                        let res = BfvNttRns.rnsKeygenInternal profile 404 (View.asReadOnly (View.ofArray kgSeed))
+                        Octets.zeroize (View.ofArray kgSeed)
+                        match res with
+                        | Error e -> Error e
+                        | Ok (sk, ek) ->
+                            counters.[0] <- counters.[0] + 1
+                            Ok { Profile = profile; Sk = sk; Ek = ek; UsePublicKey = usePublicKey; SeedTag = seedTag }
+              CreateEvaluator =
+                fun c ->
+                    if failStage = 2 then Error InvalidBfvParameters
+                    else
+                        counters.[2] <- counters.[2] + 1
+                        // Evaluator receives ONLY read-only public context (zero secret key, FHE-ADL-S03).
+                        Ok (BfvNttRns.rnsEncryptionPublicContext c.Ek)
+              Encrypt =
+                fun c x ->
+                    if failStage = 3 then Error InvalidBfvParameters
+                    else
+                        let ptPoly : int array = Array.zeroCreate c.Profile.DegreeN
+                        ptPoly.[0] <- x
+                        let encSeed = makeSeed32 (c.SeedTag + 100 + x)
+                        let res =
+                            if c.UsePublicKey then
+                                BfvNttRns.rnsEncryptPublicInternal c.Ek (View.asReadOnly (View.ofArray ptPoly)) (View.asReadOnly (View.ofArray encSeed))
+                            else
+                                BfvNttRns.rnsEncryptSecretInternal c.Sk (View.asReadOnly (View.ofArray ptPoly)) (View.asReadOnly (View.ofArray encSeed))
+                        Octets.zeroize (View.ofArray ptPoly)
+                        Octets.zeroize (View.ofArray encSeed)
+                        match res with
+                        | Error e -> Error e
+                        | Ok ct2 ->
+                            if checkCiphertextNonIdentity (BfvNttRnsEval.rnsCt2C0Flat ct2) (BfvNttRnsEval.rnsCt2C1Flat ct2) x then
+                                counters.[7] <- 1
+                            counters.[4] <- counters.[4] + 1
+                            Ok (RnsCt2 ct2)
+              Decrypt =
+                fun c ct ->
+                    if failStage = 6 then Error InvalidBfvParameters
+                    else
+                        match ct with
+                        | RnsCt3 ct3 ->
+                            let ptOut : int array = Array.zeroCreate c.Profile.DegreeN
+                            let res = BfvNttRns.rnsDecryptCt3Into c.Sk ct3 (View.ofArray ptOut)
+                            let ans = ptOut.[0]
+                            Octets.zeroize (View.ofArray ptOut)
+                            match res with
+                            | Error e -> Error e
+                            | Ok () -> Ok (if failStage = 7 then ans + 1 else ans)
+                        | RnsCt2 _ -> Error InvalidBfvParameters
+              ReleaseClient =
+                fun c ->
+                    BfvNttRns.destroyRnsSecretKey c.Sk
+                    if BfvNttRns.isRnsSecretKeyDestroyed c.Sk then
+                        counters.[6] <- 1
+                    counters.[1] <- counters.[1] + 1 }
+
+        let evalCalls : EvaluatorCalls<BfvRnsPublicContext, RnsCiphertextCarrier, BfvError> =
+            { Square =
+                fun ctx ct ->
+                    if failStage = 4 then Error InvalidBfvParameters
+                    else
+                        match ct with
+                        | RnsCt2 ct2 ->
+                            match BfvNttRnsEval.rnsSquareCt2 ctx ct2 with
+                            | Error e -> Error e
+                            | Ok ct3 ->
+                                counters.[4] <- counters.[4] + 1
+                                Ok (RnsCt3 ct3)
+                        | RnsCt3 _ -> Error InvalidBfvParameters
+              Add =
+                fun ctx left right ->
+                    if failStage = 5 then Error InvalidBfvParameters
+                    else
+                        match left, right with
+                        | RnsCt3 ct3, RnsCt2 ct2 ->
+                            match BfvNttRnsEval.rnsAddCt3Ct2 ctx ct3 ct2 with
+                            | Error e -> Error e
+                            | Ok sum3 ->
+                                counters.[4] <- counters.[4] + 1
+                                Ok (RnsCt3 sum3)
+                        | _ -> Error InvalidBfvParameters
+              ReleaseCiphertext =
+                fun _ ->
+                    counters.[5] <- counters.[5] + 1
+              ReleaseEvaluator =
+                fun _ ->
+                    counters.[3] <- counters.[3] + 1 }
+
+        let exitCode = Experiment.run clientCalls evalCalls input
+        let skOk = (counters.[0] = 0) || (counters.[6] = 1)
+        let conserved =
+            counters.[0] = counters.[1]
+            && counters.[2] = counters.[3]
+            && counters.[4] = counters.[5]
+            && skOk
+        { ExitCode = exitCode
+          ClientsCreated = counters.[0]
+          ClientsReleased = counters.[1]
+          EvalsCreated = counters.[2]
+          EvalsReleased = counters.[3]
+          CtsCreated = counters.[4]
+          CtsReleased = counters.[5]
+          SecretKeyDestroyed = skOk
+          NonIdentityCiphertextObserved = counters.[7] = 1
+          AllResourcesConserved = conserved }
+
+    // Synchronous HelloFHE.Experiment.run over Fidelity.Cryptography scalar BFV N=256 profile (#25).
+    let runScalar256Sync (usePublicKey: bool) (seedTag: int) (failStage: int) (input: int) : BfvRunSummary =
+        let counters : int array = Array.zeroCreate 8
+        let profile = BfvEval.bfvScalarProfile256 ()
+
+        let clientCalls : ClientCalls<ScalarClientState, BfvPublicContext, ScalarCiphertextCarrier, BfvError> =
+            { Create =
+                fun () ->
+                    if failStage = 1 then Error InvalidBfvParameters
+                    else
+                        let kgSeed = makeSeed32 seedTag
+                        let res = Bfv.keygenInternal profile 256 (View.asReadOnly (View.ofArray kgSeed))
+                        Octets.zeroize (View.ofArray kgSeed)
+                        match res with
+                        | Error e -> Error e
+                        | Ok (sk, ek) ->
+                            counters.[0] <- counters.[0] + 1
+                            Ok { Profile = profile; Sk = sk; Ek = ek; UsePublicKey = usePublicKey; SeedTag = seedTag }
+              CreateEvaluator =
+                fun c ->
+                    if failStage = 2 then Error InvalidBfvParameters
+                    else
+                        counters.[2] <- counters.[2] + 1
+                        Ok (Bfv.encryptionPublicContext c.Ek)
+              Encrypt =
+                fun c x ->
+                    if failStage = 3 then Error InvalidBfvParameters
+                    else
+                        let ptPoly : int array = Array.zeroCreate c.Profile.DegreeN
+                        let encSeed = makeSeed32 (c.SeedTag + 200 + x)
+                        match Bfv.encodeHelloFheScalarInto c.Profile x (View.ofArray ptPoly) with
+                        | Error e ->
+                            Octets.zeroize (View.ofArray ptPoly)
+                            Octets.zeroize (View.ofArray encSeed)
+                            Error e
+                        | Ok () ->
+                            let res =
+                                if c.UsePublicKey then
+                                    Bfv.encryptPublicInternal c.Ek (View.asReadOnly (View.ofArray ptPoly)) (View.asReadOnly (View.ofArray encSeed))
+                                else
+                                    Bfv.encryptSecretInternal c.Sk (View.asReadOnly (View.ofArray ptPoly)) (View.asReadOnly (View.ofArray encSeed))
+                            Octets.zeroize (View.ofArray ptPoly)
+                            Octets.zeroize (View.ofArray encSeed)
+                            match res with
+                            | Error e -> Error e
+                            | Ok ct2 ->
+                                if checkCiphertextNonIdentity (BfvEval.ct2C0 ct2) (BfvEval.ct2C1 ct2) x then
+                                    counters.[7] <- 1
+                                counters.[4] <- counters.[4] + 1
+                                Ok (ScalarCt2 ct2)
+              Decrypt =
+                fun c ct ->
+                    if failStage = 6 then Error InvalidBfvParameters
+                    else
+                        match ct with
+                        | ScalarCt3 ct3 ->
+                            match Bfv.decryptCt3Scalar c.Sk ct3 with
+                            | Error e -> Error e
+                            | Ok ans -> Ok (if failStage = 7 then ans + 1 else ans)
+                        | ScalarCt2 _ -> Error InvalidBfvParameters
+              ReleaseClient =
+                fun c ->
+                    Bfv.destroySecretKey c.Sk
+                    if Bfv.isSecretKeyDestroyed c.Sk then
+                        counters.[6] <- 1
+                    counters.[1] <- counters.[1] + 1 }
+
+        let evalCalls : EvaluatorCalls<BfvPublicContext, ScalarCiphertextCarrier, BfvError> =
+            { Square =
+                fun ctx ct ->
+                    if failStage = 4 then Error InvalidBfvParameters
+                    else
+                        match ct with
+                        | ScalarCt2 ct2 ->
+                            match BfvEval.squareCt2 ctx ct2 with
+                            | Error e -> Error e
+                            | Ok ct3 ->
+                                counters.[4] <- counters.[4] + 1
+                                Ok (ScalarCt3 ct3)
+                        | ScalarCt3 _ -> Error InvalidBfvParameters
+              Add =
+                fun ctx left right ->
+                    if failStage = 5 then Error InvalidBfvParameters
+                    else
+                        match left, right with
+                        | ScalarCt3 ct3, ScalarCt2 ct2 ->
+                            match BfvEval.addCt3Ct2 ctx ct3 ct2 with
+                            | Error e -> Error e
+                            | Ok sum3 ->
+                                counters.[4] <- counters.[4] + 1
+                                Ok (ScalarCt3 sum3)
+                        | _ -> Error InvalidBfvParameters
+              ReleaseCiphertext =
+                fun _ ->
+                    counters.[5] <- counters.[5] + 1
+              ReleaseEvaluator =
+                fun _ ->
+                    counters.[3] <- counters.[3] + 1 }
+
+        let exitCode = Experiment.run clientCalls evalCalls input
+        let skOk = (counters.[0] = 0) || (counters.[6] = 1)
+        let conserved =
+            counters.[0] = counters.[1]
+            && counters.[2] = counters.[3]
+            && counters.[4] = counters.[5]
+            && skOk
+        { ExitCode = exitCode
+          ClientsCreated = counters.[0]
+          ClientsReleased = counters.[1]
+          EvalsCreated = counters.[2]
+          EvalsReleased = counters.[3]
+          CtsCreated = counters.[4]
+          CtsReleased = counters.[5]
+          SecretKeyDestroyed = skOk
+          NonIdentityCiphertextObserved = counters.[7] = 1
+          AllResourcesConserved = conserved }

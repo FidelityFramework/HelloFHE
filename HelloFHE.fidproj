@@ -1,7 +1,7 @@
 [package]
 name = "HelloFHE"
-version = "0.1.0"
-description = "First-party Pure-NTU Clef demonstrator for encrypted x * x + x"
+version = "0.2.0"
+description = "First-party Pure-NTU Clef demonstrator for encrypted x * x + x over Fidelity.Cryptography BFV"
 
 [compilation]
 target = "executable"
@@ -9,11 +9,18 @@ target = "executable"
 [platform]
 word_size = 64
 
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Fidelity.Cryptography/src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Fidelity.Cryptography/src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Fhe = { path = "../Fidelity.Cryptography/src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+
 [build]
 sources = [
   "src/Arithmetic.clef",
   "src/Protocol.clef",
   "src/Experiment.clef",
+  "src/BfvProvider.clef",
   "src/Program.clef",
 ]
 output = "hellofhe-reference"

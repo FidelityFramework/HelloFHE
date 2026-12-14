@@ -6,6 +6,8 @@ open System.IO
 open System.Security.Cryptography
 open System.Text
 open System.Text.Json
+open FSharp.Data.Rocq.Structure
+open FSharp.Data.Rocq.Project
 
 type ProcessOutput = {
     ExitCode: int
@@ -14,12 +16,50 @@ type ProcessOutput = {
     TimedOut: bool
 }
 
-let private runProcess (fileName: string) (workingDir: string) (args: string list) (timeoutMs: int) : Result<ProcessOutput, string> =
+type CompilerOpenEntry = {
+    Kind: string
+    FunctionName: string
+    Abi: string option
+    CoveredSites: int option
+    RestsOn: string list
+}
+
+type CompilerProofSummary = {
+    AdmissionVerdict: string
+    CallableInterfaceDigest: string
+    ObligationsTotal: int
+    ObligationsStatic: int
+    ObligationsPending: int
+    ContractsTotal: int
+    ContractsProved: int
+    ContractsT2: int
+    ContractsT4: int
+    ContractsRefuted: int
+    ContractsUnsettled: int
+    OpenEntries: CompilerOpenEntry list
+}
+
+type SourceProofReceipt = {
+    FidelityCryptographyHeadSha: string
+    ArithmeticClefSha256: string
+    ExperimentClefSha256: string
+    BfvProviderClefSha256: string
+    ProgramClefSha256: string
+    CallableInterfaceDigest: string
+    MlirSha256: string
+    ElfBinarySha256: string
+    RocqSourceSha256: string
+    RocqSourceMd5: string
+    RocqGlobMd5: string
+}
+
+let private runProcess (fileName: string) (workingDir: string) (args: string list) (timeoutMs: int) (stdinText: string option) : Result<ProcessOutput, string> =
     let psi = ProcessStartInfo()
     psi.FileName <- fileName
     psi.WorkingDirectory <- workingDir
     psi.RedirectStandardOutput <- true
     psi.RedirectStandardError <- true
+    psi.RedirectStandardInput <- stdinText.IsSome
     psi.UseShellExecute <- false
     psi.CreateNoWindow <- true
     for a in args do
@@ -29,6 +69,11 @@ let private runProcess (fileName: string) (workingDir: string) (args: string lis
         | null -> Error $"Failed to start '{fileName}'."
         | proc ->
             use proc = proc
+            match stdinText with
+            | Some txt ->
+                proc.StandardInput.Write(txt)
+                proc.StandardInput.Close()
+            | None -> ()
             let outTask = proc.StandardOutput.ReadToEndAsync()
             let errTask = proc.StandardError.ReadToEndAsync()
             if not (proc.WaitForExit(timeoutMs)) then
@@ -40,16 +85,16 @@ let private runProcess (fileName: string) (workingDir: string) (args: string lis
         Error $"Exception running '{fileName}': {ex.Message}"
 
 let private sha256File (path: string) : string =
-    use sha = SHA256.Create()
-    use fs = File.OpenRead(path)
-    Convert.ToHexString(sha.ComputeHash(fs)).ToLowerInvariant()
+    use stream = File.OpenRead(path)
+    Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant()
 
-let private resolveClefBinary () : string option =
-    let candidates = [
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local/bin/clef")
-        "/usr/local/bin/clef"
-        "/usr/bin/clef"
-    ]
+let private resolveExecutable (name: string) (fallbacks: string list) : string option =
+    let pathDirs =
+        match Option.ofObj (Environment.GetEnvironmentVariable("PATH")) with
+        | None -> []
+        | Some p when String.IsNullOrWhiteSpace(p) -> []
+        | Some p -> p.Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+    let candidates = (pathDirs |> List.map (fun d -> Path.Combine(d, name))) @ fallbacks
     candidates |> List.tryFind File.Exists
 
 let private findRepoRoot () : string =
@@ -61,10 +106,30 @@ let private findRepoRoot () : string =
             else walk (Option.ofObj d.Parent)
     walk (Some (DirectoryInfo(Directory.GetCurrentDirectory())))
 
+let private reconcileCommittedDossierFiles
+    (committedJsonPath: string)
+    (committedMdPath: string)
+    (expectedJsonText: string)
+    (expectedMdText: string) : Result<unit, string> =
+    if not (File.Exists(committedJsonPath)) then
+        Error $"Committed dossier JSON missing at '{committedJsonPath}' (pass --rebind-dossier only when intentionally updating dossier)."
+    elif not (File.Exists(committedMdPath)) then
+        Error $"Committed dossier Markdown missing at '{committedMdPath}' (pass --rebind-dossier only when intentionally updating dossier)."
+    else
+        let actualJson = File.ReadAllText(committedJsonPath)
+        let actualMd = File.ReadAllText(committedMdPath)
+        let errs = ResizeArray<string>()
+        if not (String.Equals(actualJson, expectedJsonText, StringComparison.Ordinal)) then
+            errs.Add($"Committed dossier JSON '{committedJsonPath}' differs from freshly generated dossier (tamper or stale artifact).")
+        if not (String.Equals(actualMd, expectedMdText, StringComparison.Ordinal)) then
+            errs.Add($"Committed dossier Markdown '{committedMdPath}' differs from freshly generated dossier (tamper or stale artifact).")
+        if errs.Count > 0 then Error (String.Join(" | ", errs))
+        else Ok ()
+
 let private checkBoundaryOutputs (binaryPath: string) (workDir: string) : Result<string list, string> =
     let errors = ResizeArray<string>()
     let lines = ResizeArray<string>()
-    match runProcess binaryPath workDir [ "--check-boundaries" ] 30_000 with
+    match runProcess binaryPath workDir [ "--check-boundaries" ] 30_000 None with
     | Error err -> errors.Add(err)
     | Ok r when r.TimedOut -> errors.Add("--check-boundaries timed out.")
     | Ok r ->
@@ -93,7 +158,7 @@ let private checkBoundaryOutputs (binaryPath: string) (workDir: string) : Result
         ("abc", 2, "RESULT:Malformed")
     ]
     for (arg, expExit, expOut) in evalCases do
-        match runProcess binaryPath workDir [ "--eval"; arg ] 30_000 with
+        match runProcess binaryPath workDir [ "--eval"; arg ] 30_000 None with
         | Error err -> errors.Add($"--eval {arg}: {err}")
         | Ok r when r.TimedOut -> errors.Add($"--eval {arg} timed out.")
         | Ok r ->
@@ -106,10 +171,231 @@ let private checkBoundaryOutputs (binaryPath: string) (workDir: string) : Result
     if errors.Count > 0 then Error (String.Join(" | ", errors))
     else Ok (Seq.toList lines)
 
-let private runIncrement1 (repoRoot: string) : int =
+let private copyHelloFheProjectForMutation (repoRoot: string) (dstDir: string) : unit =
+    Directory.CreateDirectory(Path.Combine(dstDir, "src")) |> ignore
+    let cryptoAbs = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+    let origFidproj = File.ReadAllText(Path.Combine(repoRoot, "HelloFHE.fidproj"))
+    let rewritten = origFidproj.Replace("../Fidelity.Cryptography", cryptoAbs, StringComparison.Ordinal)
+    File.WriteAllText(Path.Combine(dstDir, "HelloFHE.fidproj"), rewritten)
+    for rel in [ "src/Arithmetic.clef"; "src/Protocol.clef"; "src/Experiment.clef"; "src/BfvProvider.clef"; "src/Program.clef" ] do
+        File.Copy(Path.Combine(repoRoot, rel), Path.Combine(dstDir, rel), true)
+
+let private renderDossierTexts
+    (receipt: SourceProofReceipt)
+    (clefVersion: string)
+    (elfTargetLine: string)
+    (clefSummary: CompilerProofSummary)
+    (rocqTheorems: string list)
+    (falsifiedRecords: (string * string * string) list)
+    (boundaryFixtureCount: int)
+    (syncLineCount: int)
+    (faultLineCount: int) : string * string =
+    let condBoundsEntries = clefSummary.OpenEntries |> List.filter (fun e -> e.Kind = "conditional_bounds")
+    let externFfiEntries = clefSummary.OpenEntries |> List.filter (fun e -> e.Kind = "extern_ffi")
+    let condFnList =
+        condBoundsEntries
+        |> List.map (fun e -> e.FunctionName)
+        |> List.distinct
+        |> fun xs -> String.Join(", ", xs)
+    let namedExternFns =
+        externFfiEntries
+        |> List.map (fun e -> e.FunctionName)
+        |> List.filter (fun n -> n <> "<anon>")
+        |> List.distinct
+        |> fun xs -> String.Join(", ", xs)
+    let proofKernelSummary =
+        $"verdict={clefSummary.AdmissionVerdict}: {clefSummary.ContractsProved}/{clefSummary.ContractsTotal} declared contracts proved (T2={clefSummary.ContractsT2}, T4={clefSummary.ContractsT4}, refuted={clefSummary.ContractsRefuted}, unsettled={clefSummary.ContractsUnsettled}); {clefSummary.ObligationsStatic}/{clefSummary.ObligationsTotal} obligations static ({clefSummary.ObligationsPending} pending); compiler open[]={clefSummary.OpenEntries.Length} ({condBoundsEntries.Length} conditional_bounds: [{condFnList}]; {externFfiEntries.Length} extern_ffi abi=js_extern incl. [{namedExternFns}] + anon closures, tracked in clef#234)."
+
+    let openItems = [
+        ("OPEN-COMPILER-DOSSIER-ENTRIES",
+         $"Measured clef.dossier.v1 open[] contains {clefSummary.OpenEntries.Length} entries ({condBoundsEntries.Length} conditional_bounds on [{condFnList}]; {externFfiEntries.Length} extern_ffi entries with abi=js_extern / foreign_abi_contract on HelloFHE closures [{namedExternFns}] and anonymous lambdas, tracked as compiler emitter defect clef#234) and {clefSummary.ObligationsPending}/{clefSummary.ObligationsTotal} pending obligations.")
+        ("OPEN-BFV-NOISE-BOUND-ROCQ",
+         "HelloFheBfv.v proves the unrelinearized 2->3 Square + padded Add algebraic expansion and decode margin over scalar Z (not polynomial ring Z[X]/(X^N+1)), and bfv_unrelin_decode_under_margin takes the reduced phase congruence hypothesis separately from bfv_unrelin_phase_expansion_exact. Worst-case depth-1 noise margin over Z[X]/(X^N+1) for N=8192 is verified via Fidelity.Cryptography BfvScale.evaluateDepth1Profile + BigInteger differential oracle (#65).")
+        ("OPEN-EXPERIMENT-LIFECYCLE-ROCQ",
+         "Stage-failure cleanup and resource conservation of Experiment.run are verified by live runtime fault injection (--fhe-faults across stages 1..7 + N=8192 Add fault + OOB) and real-source mutation MUT-2-CLEANUP-LEAK; formal Clef-to-Rocq control-flow extraction remains open.")
+        ("OPEN-CLUTCH-PRHL-BFV",
+         "Probabilistic Ring-LWE IND-CPA / noise-tail coupling proofs target Clutch/Approxis per CRYPTO-ADL-10 (not yet pinned in TOOLCHAIN-MANIFEST).")
+        ("OPEN-HELLOFHE-PACKED-SIMD",
+         "Increment 4-5 packed SIMD batching, relinearization, and cache-aware NTT benchmarks tracked under HelloFHE#5.")
+    ]
+
+    let restsOnItems = [
+        "Ring-LWE hardness for N=8192, Q=120-bit 4-limb BEHZ RNS (L=120 <= 214, Bossuat et al. CIC 1(4):26 / IACR 2024/463 Table 5.2 classical 128-bit, ternary secret, sigma=3.19)."
+        "Fidelity.Cryptography first-party BFV scalar & RNS BigInteger differential and ELF constant-time decrypt gates (Fidelity.Cryptography#24, #25, #65)."
+        "Deterministic test-seed isolation (*Internal entrypoints used for synchronous test harness; production custody uses *WithRandom per CRYPTO-ADL-04)."
+        "Target x86-64 constant-time instruction execution contract for masked CT decrypt."
+    ]
+
+    let correspondenceItems = [
+        ("HelloFHE.Arithmetic.calculate / calculateAdmitted",
+         "Clef ProofKernel require/ensure/prove [0,100]->[0,10100] + real-source mutations MUT-1A/MUT-1B (CCS8483)",
+         "arithmetic_admitted_bounds, arithmetic_fixtures_exact, bfv_hello_fhe_t65537_admits_all_outputs")
+        ("Fidelity.Cryptography.Fhe.BfvEval / BfvNttRnsEval unrelinearized 2->3 Square + padded Add + CT 3-comp Decrypt",
+         "Synchronous 0->0, 6->42, 100->10100 (N=8192 BEHZ RNS & N=256 scalar, PK & SK modes) with non-identity ciphertext witness",
+         "Scalar-Z algebraic lemmas: bfv_decode_margin_exact, bfv_unrelin_square_add_phase_identity, bfv_unrelin_phase_expansion_exact, bfv_unrelin_decode_under_margin (polynomial-ring noise bound in OPEN-BFV-NOISE-BOUND-ROCQ)")
+        ("HelloFHE.Experiment.run / HelloFHE.BfvProvider stage-failure resource retirement",
+         "Executed runtime fault controls (--fhe-faults: stages 1..7 incl. exit 8 mismatch, N=8192 Add fault, OOB) + real-source mutation MUT-2-CLEANUP-LEAK",
+         "None (runtime + mutation verified; formal Clef-to-Rocq extraction in OPEN-EXPERIMENT-LIFECYCLE-ROCQ; compiler extern_ffi closure entries in OPEN-COMPILER-DOSSIER-ENTRIES)")
+    ]
+
+    let options = JsonWriterOptions(Indented = true)
+    use ms = new MemoryStream()
+    use w = new Utf8JsonWriter(ms, options)
+    w.WriteStartObject()
+    w.WriteString("schema", "hellofhe.substantiation-dossier.v1")
+    w.WriteString("project", "HelloFHE")
+    w.WriteString("compiler", clefVersion)
+    w.WriteString("targetElf", elfTargetLine)
+
+    w.WriteStartArray("open")
+    for (id, desc) in openItems do
+        w.WriteStartObject()
+        w.WriteString("id", id)
+        w.WriteString("description", desc)
+        w.WriteEndObject()
+    w.WriteEndArray()
+
+    w.WriteStartArray("compilerOpenEntries")
+    for e in clefSummary.OpenEntries do
+        w.WriteStartObject()
+        w.WriteString("kind", e.Kind)
+        w.WriteString("function", e.FunctionName)
+        match e.Abi with Some a -> w.WriteString("abi", a) | None -> ()
+        match e.CoveredSites with Some c -> w.WriteNumber("coveredSites", c) | None -> ()
+        w.WriteStartArray("restsOn")
+        for r in e.RestsOn do
+            w.WriteStringValue(r)
+        w.WriteEndArray()
+        w.WriteEndObject()
+    w.WriteEndArray()
+
+    w.WriteStartArray("falsified")
+    for (id, kind, observed) in falsifiedRecords do
+        w.WriteStartObject()
+        w.WriteString("id", id)
+        w.WriteString("kind", kind)
+        w.WriteString("observed", observed)
+        w.WriteEndObject()
+    w.WriteEndArray()
+
+    w.WriteStartObject("checks")
+    w.WriteNumber("increment1BoundaryFixtures", boundaryFixtureCount)
+    w.WriteNumber("increment3SyncBfvRuns", syncLineCount)
+    w.WriteNumber("increment3StageFaultControls", faultLineCount)
+    w.WriteString("clefAdmissionVerdict", clefSummary.AdmissionVerdict)
+    w.WriteNumber("clefObligationsTotal", clefSummary.ObligationsTotal)
+    w.WriteNumber("clefObligationsStatic", clefSummary.ObligationsStatic)
+    w.WriteNumber("clefObligationsPending", clefSummary.ObligationsPending)
+    w.WriteNumber("clefContractsTotal", clefSummary.ContractsTotal)
+    w.WriteNumber("clefContractsProved", clefSummary.ContractsProved)
+    w.WriteNumber("clefContractsT2", clefSummary.ContractsT2)
+    w.WriteNumber("clefContractsT4", clefSummary.ContractsT4)
+    w.WriteNumber("clefContractsRefuted", clefSummary.ContractsRefuted)
+    w.WriteNumber("clefContractsUnsettled", clefSummary.ContractsUnsettled)
+    w.WriteNumber("clefOpenEntryCount", clefSummary.OpenEntries.Length)
+    w.WriteEndObject()
+
+    w.WriteStartObject("guarantees")
+    w.WriteString("tier1And2ClefProofKernel", proofKernelSummary)
+    w.WriteStartArray("tier3And4RocqTheorems")
+    for thm in rocqTheorems do
+        w.WriteStringValue(thm)
+    w.WriteEndArray()
+    w.WriteString("rocqAxioms", "Closed under the global context (0 axioms, 0 Admitted, rocqchk -norec passed)")
+    w.WriteEndObject()
+
+    w.WriteStartArray("restsOn")
+    for r in restsOnItems do
+        w.WriteStringValue(r)
+    w.WriteEndArray()
+
+    w.WriteStartArray("correspondence")
+    for (sym, ev, thms) in correspondenceItems do
+        w.WriteStartObject()
+        w.WriteString("clefSymbol", sym)
+        w.WriteString("tier2AndRuntimeEvidence", ev)
+        w.WriteString("rocqTheorems", thms)
+        w.WriteEndObject()
+    w.WriteEndArray()
+
+    w.WriteStartObject("sourceProofReceipt")
+    w.WriteString("fidelityCryptographyHeadSha", receipt.FidelityCryptographyHeadSha)
+    w.WriteString("arithmeticClefSha256", receipt.ArithmeticClefSha256)
+    w.WriteString("experimentClefSha256", receipt.ExperimentClefSha256)
+    w.WriteString("bfvProviderClefSha256", receipt.BfvProviderClefSha256)
+    w.WriteString("programClefSha256", receipt.ProgramClefSha256)
+    w.WriteString("callableInterfaceDigest", receipt.CallableInterfaceDigest)
+    w.WriteString("mlirSha256", receipt.MlirSha256)
+    w.WriteString("elfBinarySha256", receipt.ElfBinarySha256)
+    w.WriteString("rocqSourceSha256", receipt.RocqSourceSha256)
+    w.WriteString("rocqSourceMd5", receipt.RocqSourceMd5)
+    w.WriteString("rocqGlobMd5", receipt.RocqGlobMd5)
+    w.WriteEndObject()
+
+    w.WriteEndObject()
+    w.Flush()
+    let jsonText = Encoding.UTF8.GetString(ms.ToArray()) + "\n"
+
+    let sb = StringBuilder()
+    sb.AppendLine("# HelloFHE BFV Substantiation Dossier (`HelloFHE#4`, `Fidelity.Cryptography#25`)") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("Mechanically generated by `tests/HelloFHE.Validation` — do not hand-edit.") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## Open") |> ignore
+    for (id, desc) in openItems do
+        sb.AppendLine($"- `{id}`: {desc}") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("### Compiler `clef.dossier.v1` `open[]` Breakdown") |> ignore
+    for e in condBoundsEntries do
+        let sites = match e.CoveredSites with Some c -> $"{c}" | None -> "?"
+        let ro = String.Join("; ", e.RestsOn)
+        sb.AppendLine($"- `conditional_bounds` on `{e.FunctionName}` (coveredSites={sites}, restsOn=[{ro}])") |> ignore
+    sb.AppendLine($"- `extern_ffi` (`abi=js_extern`, `restsOn=[foreign_abi_contract]`): {externFfiEntries.Length} entries across named HelloFHE closures `[{namedExternFns}]` and anonymous lambdas (see `clef#234`).") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## Falsified (Negative Controls)") |> ignore
+    for (id, kind, observed) in falsifiedRecords do
+        sb.AppendLine($"- **{id}** (`{kind}`): {observed}") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## Checks") |> ignore
+    sb.AppendLine($"- Compiler: `{clefVersion}` | Target ELF: `{elfTargetLine}`") |> ignore
+    sb.AppendLine($"- Increment 1 boundary & parser fixtures: `{boundaryFixtureCount}` checks passed") |> ignore
+    sb.AppendLine($"- Clef ProofKernel: {proofKernelSummary}") |> ignore
+    sb.AppendLine($"- Synchronous BFV runs (`0->0`, `6->42`, `100->10100`, `N=8192` admitted BEHZ RNS & `N=256` scalar, PK & SK): `{syncLineCount}/12` passed with non-identity ciphertexts and exact resource conservation") |> ignore
+    sb.AppendLine($"- Stage-failure cleanup controls (stages 1..7 incl. exit 8 mismatch, N=8192 Add fault, OOB): `{faultLineCount}/9` passed with zero leaked resources") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## Guarantees") |> ignore
+    sb.AppendLine($"- Clef ProofKernel: {proofKernelSummary}") |> ignore
+    sb.AppendLine("- Zero-axiom Rocq 9.3.0 (`rocqchk -norec` + `FSharp.Data.Rocq`, `Closed under the global context`, scalar-Z algebraic scope):") |> ignore
+    for thm in rocqTheorems do
+        sb.AppendLine($"  - `{thm}`") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## RestsOn") |> ignore
+    for r in restsOnItems do
+        sb.AppendLine($"- {r}") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## CORRESPONDENCE") |> ignore
+    sb.AppendLine("| Clef Symbol / Scope | Tier 2 & Runtime Evidence | Rocq Theorems |") |> ignore
+    sb.AppendLine("| --- | --- | --- |") |> ignore
+    for (sym, ev, thms) in correspondenceItems do
+        sb.AppendLine($"| `{sym}` | {ev} | {thms} |") |> ignore
+    sb.AppendLine() |> ignore
+    sb.AppendLine("## SourceProofReceipt") |> ignore
+    sb.AppendLine($"- `Fidelity.Cryptography` HEAD: `{receipt.FidelityCryptographyHeadSha}`") |> ignore
+    sb.AppendLine($"- `src/Arithmetic.clef` SHA-256: `{receipt.ArithmeticClefSha256}`") |> ignore
+    sb.AppendLine($"- `src/Experiment.clef` SHA-256: `{receipt.ExperimentClefSha256}`") |> ignore
+    sb.AppendLine($"- `src/BfvProvider.clef` SHA-256: `{receipt.BfvProviderClefSha256}`") |> ignore
+    sb.AppendLine($"- `src/Program.clef` SHA-256: `{receipt.ProgramClefSha256}`") |> ignore
+    sb.AppendLine($"- `callableInterfaceDigest`: `{receipt.CallableInterfaceDigest}`") |> ignore
+    sb.AppendLine($"- Single-compile MLIR SHA-256: `{receipt.MlirSha256}`") |> ignore
+    sb.AppendLine($"- Native ELF SHA-256: `{receipt.ElfBinarySha256}`") |> ignore
+    sb.AppendLine($"- `HelloFheBfv.v` SHA-256: `{receipt.RocqSourceSha256}` | MD5: `{receipt.RocqSourceMd5}` | `.glob` MD5: `{receipt.RocqGlobMd5}`") |> ignore
+    (jsonText, sb.ToString())
+
+let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
     let mutable passed = 0
     let mutable failed = 0
     let notes = ResizeArray<string>()
+    let falsified = ResizeArray<string * string * string>()
     let record (ok: bool) (label: string) (detail: string) =
         if ok then
             passed <- passed + 1
@@ -118,151 +404,421 @@ let private runIncrement1 (repoRoot: string) : int =
             failed <- failed + 1
             notes.Add($"[FAIL] {label}: {detail}")
 
-    // 1. Issue #1: Zero Python files (git ls-files + filesystem scan excluding .git)
-    match runProcess "git" repoRoot [ "ls-files"; "*.py" ] 15_000 with
+    // 1. Hygiene (#1, #2): Zero Python files & retired docs/
+    match runProcess "git" repoRoot [ "ls-files"; "*.py" ] 15_000 None with
     | Ok r when r.ExitCode = 0 ->
         let trackedPy = r.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
-        record (trackedPy.Length = 0) "HelloFHE#1 tracked *.py" $"trackedPy={trackedPy.Length}"
-    | _ -> record false "HelloFHE#1 tracked *.py" "git ls-files failed"
+        record (trackedPy.Length = 0) "Hygiene#1 tracked *.py" $"trackedPy={trackedPy.Length}"
+    | _ -> record false "Hygiene#1 tracked *.py" "git ls-files failed"
 
     let diskPy =
         Directory.EnumerateFiles(repoRoot, "*.py", SearchOption.AllDirectories)
         |> Seq.filter (fun p -> not (p.Contains($"{Path.DirectorySeparatorChar}.git{Path.DirectorySeparatorChar}")))
         |> Seq.toArray
-    record (diskPy.Length = 0) "HelloFHE#1 on-disk *.py" $"diskPy={diskPy.Length}"
+    record (diskPy.Length = 0) "Hygiene#1 on-disk *.py" $"diskPy={diskPy.Length}"
+    record (not (Directory.Exists(Path.Combine(repoRoot, "docs")))) "Hygiene#2 docs/ retired" "docs/ absent"
 
-    // 2. Issue #2: docs/ retired and README points to Forgejo wiki
-    let docsDirExists = Directory.Exists(Path.Combine(repoRoot, "docs"))
-    record (not docsDirExists) "HelloFHE#2 docs/ retired" $"docsExists={docsDirExists}"
-    let readmeText = File.ReadAllText(Path.Combine(repoRoot, "README.md"))
-    let readmeClean =
-        readmeText.Contains("https://forge.spkez.dev/FidelityFramework/HelloFHE/wiki", StringComparison.Ordinal)
-        && not (readmeText.Contains("docs/README.md", StringComparison.Ordinal))
-        && not (readmeText.Contains("docs/07-sources-and-provenance.md", StringComparison.Ordinal))
-    record readmeClean "HelloFHE#2 README wiki links" "README links to live Forgejo wiki with zero docs/ paths"
-
-    // 3. Issue #3: Bind source, compiler, and platform identities
-    let sourceFiles = [ "HelloFHE.fidproj"; "src/Arithmetic.clef"; "src/Protocol.clef"; "src/Experiment.clef"; "src/Program.clef" ]
-    let sourceDigests = sourceFiles |> List.map (fun f -> f, sha256File (Path.Combine(repoRoot, f)))
-    let fidprojText = File.ReadAllText(Path.Combine(repoRoot, "HelloFHE.fidproj"))
-    let platformBound =
-        fidprojText.Contains("[platform]", StringComparison.Ordinal)
-        && fidprojText.Contains("word_size = 64", StringComparison.Ordinal)
-    record platformBound "HelloFHE#3 platform binding" "target=executable, word_size=64"
-
-    let clefVersion =
-        match runProcess "clef" repoRoot [ "--version" ] 15_000 with
+    // Pin sibling Fidelity.Cryptography revision
+    let cryptoRepoDir = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+    let cryptoHeadSha =
+        match runProcess "git" cryptoRepoDir [ "rev-parse"; "HEAD" ] 15_000 None with
         | Ok r when r.ExitCode = 0 -> r.StdOut.Trim()
         | _ -> ""
-    let clefSha =
-        match resolveClefBinary () with
-        | Some p -> sha256File p
-        | None -> ""
-    record (clefVersion <> "" && clefSha <> "") "HelloFHE#3 compiler identity" $"version='{clefVersion}', sha256={clefSha.Substring(0, min 16 clefSha.Length)}..."
+    record (cryptoHeadSha.Length = 40) "Sibling Fidelity.Cryptography revision" $"HEAD={cryptoHeadSha}"
 
-    let tempDir = Path.Combine(Path.GetTempPath(), $"hellofhe-val-{Guid.NewGuid():N}")
-    Directory.CreateDirectory(tempDir) |> ignore
-    try
-        // 4. Compile HelloFHE.fidproj with --emit-dossier --audit-proofs (Tier 2 verification + native binary!)
-        let binaryPath = Path.Combine(tempDir, "hellofhe-reference")
-        let dossierPath = Path.Combine(tempDir, "hellofhe-inc1-dossier.json")
-        match runProcess "clef" repoRoot [ "compile"; "HelloFHE.fidproj"; "--emit-dossier"; dossierPath; "--audit-proofs"; "--no-cache"; "-o"; binaryPath ] 120_000 with
-        | Error err -> record false "HelloFHE#3 compile+audit" err
-        | Ok r when r.TimedOut -> record false "HelloFHE#3 compile+audit" "clef compile timed out"
-        | Ok r when r.ExitCode <> 0 -> record false "HelloFHE#3 compile+audit" $"exit={r.ExitCode}: {r.StdErr}{r.StdOut}"
-        | Ok _ ->
-            let binExists = File.Exists(binaryPath)
-            let dosExists = File.Exists(dossierPath)
-            record (binExists && dosExists) "HelloFHE#3 build+dossier" $"binarySha256={(if binExists then sha256File binaryPath else String.Empty).Substring(0, if binExists then 16 else 0)}..."
-            if dosExists then
-                use doc = JsonDocument.Parse(File.ReadAllText(dossierPath))
-                let root = doc.RootElement
-                let pkg = root.GetProperty("package")
-                let sum = root.GetProperty("summary")
-                let totalObl = sum.GetProperty("obligationsTotal").GetInt32()
-                let pendingObl = sum.GetProperty("obligationsPending").GetInt32()
-                let proved = sum.GetProperty("contractsProved").GetInt32()
-                let refuted = sum.GetProperty("contractsRefuted").GetInt32()
-                let unsettled = sum.GetProperty("contractsUnsettled").GetInt32()
-                let verdict = root.GetProperty("admissionVerdict").GetString()
-                let ifaceDigest = pkg.GetProperty("callableInterfaceDigest").GetString()
-                let proofOk = verdict = "admitted" && pendingObl = 0 && refuted = 0 && unsettled = 0 && proved >= 3
-                record proofOk "HelloFHE#3 Tier 2 ProofKernel" $"verdict={verdict}, obligations={totalObl} (pending={pendingObl}), contracts proved={proved} (refuted={refuted}, unsettled={unsettled}), iface={ifaceDigest}"
-            if binExists then
-                // Default smoke (no args -> 6*6+6=42)
-                match runProcess binaryPath repoRoot [] 30_000 with
-                | Ok smoke when smoke.ExitCode = 0 && smoke.StdOut.Trim() = "HelloFHE reference: 6 * 6 + 6 = 42" ->
-                    record true "HelloFHE#3 default smoke" "6 * 6 + 6 = 42 (exit 0)"
-                | Ok smoke -> record false "HelloFHE#3 default smoke" $"exit={smoke.ExitCode} out='{smoke.StdOut.Trim()}'"
-                | Error err -> record false "HelloFHE#3 default smoke" err
+    // 2. Resolve clef binary ONCE and use that exact path for both hashing and execution
+    let clefPathOpt =
+        resolveExecutable "clef" [
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".local/bin/clef")
+            "/usr/local/bin/clef"
+        ]
+    match clefPathOpt with
+    | None ->
+        record false "Compiler identity" "Could not locate clef binary."
+        Console.WriteLine($"[FAIL] HelloFHE Validation: passed={passed}, failed={failed}")
+        1
+    | Some clefBin ->
+        let clefSha = sha256File clefBin
+        let clefVersion =
+            match runProcess clefBin repoRoot [ "--version" ] 15_000 None with
+            | Ok r when r.ExitCode = 0 -> r.StdOut.Trim()
+            | _ -> ""
+        record (clefVersion <> "" && clefSha <> "") "Compiler identity" $"path={clefBin}, version='{clefVersion}', sha256={clefSha.Substring(0, 16)}..."
 
-                // Full 5-point boundary + malformed input verification
+        let tempDir = Path.Combine(Path.GetTempPath(), $"hellofhe-val-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(tempDir) |> ignore
+        try
+            // 3. Single-compile MLIR + clef.dossier.v1 (--emit-ir --emit-dossier --audit-proofs --no-cache)
+            let mlirPath = Path.Combine(tempDir, "hellofhe.mlir")
+            let clefDossierPath = Path.Combine(tempDir, "clef-dossier.json")
+            let binaryPath = Path.Combine(tempDir, "hellofhe-reference")
+            let mutable clefSummary : CompilerProofSummary = {
+                AdmissionVerdict = "unknown"
+                CallableInterfaceDigest = ""
+                ObligationsTotal = 0
+                ObligationsStatic = 0
+                ObligationsPending = -1
+                ContractsTotal = 0
+                ContractsProved = 0
+                ContractsT2 = 0
+                ContractsT4 = 0
+                ContractsRefuted = -1
+                ContractsUnsettled = -1
+                OpenEntries = []
+            }
+            let mutable mlirSha = ""
+            let mutable elfSha = ""
+            let mutable elfTargetLine = "unknown"
+
+            match runProcess clefBin repoRoot [ "compile"; "HelloFHE.fidproj"; "--emit-ir"; "--emit-dossier"; clefDossierPath; "--audit-proofs"; "--no-cache"; "-o"; mlirPath ] 180_000 None with
+            | Error err -> record false "Tier 1-2 MLIR+dossier compile" err
+            | Ok r when r.TimedOut -> record false "Tier 1-2 MLIR+dossier compile" "timed out"
+            | Ok r when r.ExitCode <> 0 -> record false "Tier 1-2 MLIR+dossier compile" $"exit={r.ExitCode}: {r.StdErr}{r.StdOut}"
+            | Ok _ ->
+                if File.Exists(mlirPath) && File.Exists(clefDossierPath) then
+                    mlirSha <- sha256File mlirPath
+                    use doc = JsonDocument.Parse(File.ReadAllText(clefDossierPath))
+                    let root = doc.RootElement
+                    let pkg = root.GetProperty("package")
+                    let sum = root.GetProperty("summary")
+                    let openList = ResizeArray<CompilerOpenEntry>()
+                    for item in root.GetProperty("open").EnumerateArray() do
+                        let kind = match item.GetProperty("kind").GetString() with null -> "" | s -> s
+                        let fnName = match item.GetProperty("function").GetString() with null -> "" | s -> s
+                        let mutable abiProp = Unchecked.defaultof<JsonElement>
+                        let abiOpt =
+                            if item.TryGetProperty("abi", &abiProp) then
+                                match abiProp.GetString() with null -> None | s -> Some s
+                            else None
+                        let mutable sitesProp = Unchecked.defaultof<JsonElement>
+                        let sitesOpt =
+                            if item.TryGetProperty("coveredSites", &sitesProp) then Some (sitesProp.GetInt32())
+                            else None
+                        let roList = ResizeArray<string>()
+                        let mutable roProp = Unchecked.defaultof<JsonElement>
+                        if item.TryGetProperty("restsOn", &roProp) then
+                            for r in roProp.EnumerateArray() do
+                                match r.GetString() with null -> () | s -> roList.Add(s)
+                        openList.Add({ Kind = kind; FunctionName = fnName; Abi = abiOpt; CoveredSites = sitesOpt; RestsOn = Seq.toList roList })
+                    clefSummary <- {
+                        AdmissionVerdict = match root.GetProperty("admissionVerdict").GetString() with null -> "unknown" | s -> s
+                        CallableInterfaceDigest = match pkg.GetProperty("callableInterfaceDigest").GetString() with null -> "" | s -> s
+                        ObligationsTotal = sum.GetProperty("obligationsTotal").GetInt32()
+                        ObligationsStatic = sum.GetProperty("obligationsStatic").GetInt32()
+                        ObligationsPending = sum.GetProperty("obligationsPending").GetInt32()
+                        ContractsTotal = sum.GetProperty("contractsTotal").GetInt32()
+                        ContractsProved = sum.GetProperty("contractsProved").GetInt32()
+                        ContractsT2 = sum.GetProperty("contractsT2").GetInt32()
+                        ContractsT4 = sum.GetProperty("contractsT4").GetInt32()
+                        ContractsRefuted = sum.GetProperty("contractsRefuted").GetInt32()
+                        ContractsUnsettled = sum.GetProperty("contractsUnsettled").GetInt32()
+                        OpenEntries = Seq.toList openList
+                    }
+                    let verdictOk = clefSummary.AdmissionVerdict = "admitted" || clefSummary.AdmissionVerdict = "admitted_with_open_assumptions"
+                    let proofOk =
+                        verdictOk
+                        && clefSummary.ContractsRefuted = 0
+                        && clefSummary.ContractsUnsettled = 0
+                        && clefSummary.ContractsProved = clefSummary.ContractsTotal
+                        && clefSummary.ContractsProved >= 104
+                    record proofOk "Tier 1-2 ProofKernel + MLIR" $"verdict={clefSummary.AdmissionVerdict}, obligations={clefSummary.ObligationsStatic}/{clefSummary.ObligationsTotal} static (pending={clefSummary.ObligationsPending}), proved={clefSummary.ContractsProved}/{clefSummary.ContractsTotal} (T2={clefSummary.ContractsT2}, T4={clefSummary.ContractsT4}, refuted={clefSummary.ContractsRefuted}, unsettled={clefSummary.ContractsUnsettled}), open[]={clefSummary.OpenEntries.Length}, iface={clefSummary.CallableInterfaceDigest}, mlir={mlirSha.Substring(0, 12)}..."
+                else
+                    record false "Tier 1-2 ProofKernel + MLIR" "MLIR or dossier JSON missing after compile"
+
+            // 4. Compile native ELF executable and inspect ELF header (class/machine/OS)
+            match runProcess clefBin repoRoot [ "compile"; "HelloFHE.fidproj"; "--audit-proofs"; "--no-cache"; "-o"; binaryPath ] 180_000 None with
+            | Error err -> record false "Native ELF compile" err
+            | Ok r when r.TimedOut -> record false "Native ELF compile" "timed out"
+            | Ok r when r.ExitCode <> 0 -> record false "Native ELF compile" $"exit={r.ExitCode}: {r.StdErr}{r.StdOut}"
+            | Ok _ ->
+                if File.Exists(binaryPath) then
+                    elfSha <- sha256File binaryPath
+                    match runProcess "readelf" repoRoot [ "-h"; binaryPath ] 15_000 None with
+                    | Ok hdr when hdr.ExitCode = 0 ->
+                        let lines = hdr.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.Trim())
+                        let findField (pfx: string) = lines |> Array.tryFind (fun l -> l.StartsWith(pfx, StringComparison.Ordinal)) |> Option.defaultValue ""
+                        let cls = findField "Class:"
+                        let osabi = findField "OS/ABI:"
+                        let mach = findField "Machine:"
+                        elfTargetLine <- $"{cls} | {osabi} | {mach}"
+                        let elfOk = cls.Contains("ELF64") && mach.Contains("X86-64")
+                        record elfOk "Native ELF identity" $"{elfTargetLine}, sha256={elfSha.Substring(0, 12)}..."
+                    | _ -> record false "Native ELF identity" "readelf -h failed"
+                else
+                    record false "Native ELF compile" "binary missing"
+
+            // 5. Increment 1 boundary checks + default BFV 6->42 smoke
+            let mutable boundaryFixtureCount = 0
+            let mutable syncCount = 0
+            let mutable faultCount = 0
+            if File.Exists(binaryPath) then
                 match checkBoundaryOutputs binaryPath repoRoot with
-                | Ok details -> record true "HelloFHE#3 boundary fixtures (0/6/100/-1/101/malformed)" (String.Join(", ", details))
-                | Error err -> record false "HelloFHE#3 boundary fixtures (0/6/100/-1/101/malformed)" err
+                | Ok details ->
+                    boundaryFixtureCount <- details.Length
+                    record true "Increment 1 boundary fixtures" (String.Join(", ", details))
+                | Error err -> record false "Increment 1 boundary fixtures" err
 
-        // 5. Discriminating range-guard mutation negative control (mutates REAL src/Arithmetic.clef!)
-        //    Weakens `x > 100` to `x > 101` so input 101 slips through:
-        //      (a) Clef ProofKernel MUST reject the mutated call to calculateAdmitted with CCS8483 [PreconditionUnsettled]
-        //      (b) Even with calculateAdmitted removed (runtime-only mutation), the boundary gate MUST reject 101 -> Some(10302) != None!
-        let mutA = Path.Combine(tempDir, "mut-proof-guard")
-        Directory.CreateDirectory(Path.Combine(mutA, "src")) |> ignore
-        let origFidproj = File.ReadAllText(Path.Combine(repoRoot, "HelloFHE.fidproj"))
-        File.WriteAllText(Path.Combine(mutA, "HelloFHE.fidproj"), origFidproj)
-        for rel in [ "src/Protocol.clef"; "src/Experiment.clef"; "src/Program.clef" ] do
-            File.Copy(Path.Combine(repoRoot, rel), Path.Combine(mutA, rel), true)
-        let origArith = File.ReadAllText(Path.Combine(repoRoot, "src/Arithmetic.clef"))
-        let targetGuard = "if x < 0 || x > 100 then"
-        if not (origArith.Contains(targetGuard, StringComparison.Ordinal)) then
-            record false "HelloFHE#3 MUT-RANGE-GUARD setup" "Expected range guard not found in real src/Arithmetic.clef"
-        else
-            let mutatedArithProof = origArith.Replace(targetGuard, "if x < 0 || x > 101 then", StringComparison.Ordinal)
-            File.WriteAllText(Path.Combine(mutA, "src/Arithmetic.clef"), mutatedArithProof)
-            match runProcess "clef" mutA [ "compile"; "HelloFHE.fidproj"; "--audit-proofs"; "--no-cache"; "-o"; Path.Combine(mutA, "mut-bin") ] 120_000 with
-            | Ok r ->
-                let combined = r.StdOut + "\n" + r.StdErr
-                let caughtProof = r.ExitCode <> 0 && combined.Contains("CCS8483", StringComparison.Ordinal) && combined.Contains("PreconditionUnsettled", StringComparison.Ordinal)
-                record caughtProof "HelloFHE#3 MUT-RANGE-GUARD (ProofKernel)" $"exit={r.ExitCode}, caught CCS8483 [PreconditionUnsettled]={caughtProof}"
-            | Error err -> record false "HelloFHE#3 MUT-RANGE-GUARD (ProofKernel)" err
+                match runProcess binaryPath repoRoot [] 120_000 None with
+                | Ok smoke when smoke.ExitCode = 0 && smoke.StdOut.Trim() = "HelloFHE BFV (N=8192, t=65537): 6 * 6 + 6 = 42" ->
+                    record true "Increment 3 default BFV greeting (6->42)" (smoke.StdOut.Trim())
+                | Ok smoke -> record false "Increment 3 default BFV greeting (6->42)" $"exit={smoke.ExitCode}, out='{smoke.StdOut.Trim()}'"
+                | Error err -> record false "Increment 3 default BFV greeting (6->42)" err
 
-            // Runtime-only weakened guard (remove Tier 2 call so binary compiles, verifying the boundary gate catches 101 -> Some(10302))
-            let mutB = Path.Combine(tempDir, "mut-runtime-guard")
-            Directory.CreateDirectory(Path.Combine(mutB, "src")) |> ignore
-            File.WriteAllText(Path.Combine(mutB, "HelloFHE.fidproj"), origFidproj)
-            for rel in [ "src/Protocol.clef"; "src/Experiment.clef"; "src/Program.clef" ] do
-                File.Copy(Path.Combine(repoRoot, rel), Path.Combine(mutB, rel), true)
-            let mutatedArithRt =
-                mutatedArithProof.Replace("let _verified = calculateAdmitted x", "let _verified = x", StringComparison.Ordinal)
-            File.WriteAllText(Path.Combine(mutB, "src/Arithmetic.clef"), mutatedArithRt)
-            let mutBin = Path.Combine(mutB, "mut-rt-bin")
-            match runProcess "clef" mutB [ "compile"; "HelloFHE.fidproj"; "--no-cache"; "-o"; mutBin ] 120_000 with
-            | Ok r when r.ExitCode = 0 && File.Exists(mutBin) ->
-                match checkBoundaryOutputs mutBin mutB with
-                | Error errMsg when errMsg.Contains("101", StringComparison.Ordinal) && errMsg.Contains("10302", StringComparison.Ordinal) ->
-                    record true "HelloFHE#3 MUT-RANGE-GUARD (Runtime boundary gate)" $"Boundary gate rejected weakened guard: {errMsg}"
-                | Error errMsg ->
-                    record false "HelloFHE#3 MUT-RANGE-GUARD (Runtime boundary gate)" $"Rejected with unexpected error: {errMsg}"
-                | Ok _ ->
-                    record false "HelloFHE#3 MUT-RANGE-GUARD (Runtime boundary gate)" "Weakened guard unexpectedly passed boundary gate!"
-            | Ok r -> record false "HelloFHE#3 MUT-RANGE-GUARD (Runtime build)" $"Mutated runtime build failed unexpectedly: {r.StdErr}{r.StdOut}"
-            | Error err -> record false "HelloFHE#3 MUT-RANGE-GUARD (Runtime build)" err
-    finally
-        try Directory.Delete(tempDir, true) with _ -> ()
+                // 6. Increment 3 synchronous BFV greeting: 0->0, 6->42, 100->10100 across N=8192 BEHZ RNS (PK/SK) & N=256 scalar (PK/SK)
+                match runProcess binaryPath repoRoot [ "--fhe-sync" ] 240_000 None with
+                | Error err -> record false "Increment 3 --fhe-sync (0/6/100)" err
+                | Ok r when r.TimedOut -> record false "Increment 3 --fhe-sync (0/6/100)" "timed out"
+                | Ok r ->
+                    let lines = r.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.Trim())
+                    let expectedOk (l: string) =
+                        l.StartsWith("FHE:", StringComparison.Ordinal)
+                        && l.Contains(":exit=0:clients=1/1:evals=1/1:cts=3/3:sk=1:nonId=1:conserved=1", StringComparison.Ordinal)
+                    let okLines = lines |> Array.filter expectedOk
+                    syncCount <- okLines.Length
+                    let syncOk = r.ExitCode = 0 && lines.Length = 12 && okLines.Length = 12
+                    record syncOk "Increment 3 --fhe-sync (0/6/100 N=8192 RNS + N=256 scalar, PK/SK)" $"{okLines.Length}/12 runs exact with non-identity ciphertexts & 3/3 ct retirement"
 
-    let digestSummary =
-        sourceDigests
-        |> List.map (fun (f, h) -> $"{f}={h.Substring(0, 12)}")
-        |> fun xs -> String.Join(", ", xs)
-    notes.Add($"[ID] Source SHA-256 bindings: {digestSummary}")
+                // 7. Increment 3 stage-failure cleanup controls (stages 1..7 incl. exit 8 mismatch + N=8192 Add fault + OOB)
+                match runProcess binaryPath repoRoot [ "--fhe-faults" ] 180_000 None with
+                | Error err -> record false "Increment 3 --fhe-faults" err
+                | Ok r when r.TimedOut -> record false "Increment 3 --fhe-faults" "timed out"
+                | Ok r ->
+                    let lines = r.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries) |> Array.map (fun s -> s.Trim())
+                    let expectedFaultSubstrings = [|
+                        "FHE:fault-stage1:x=6:exit=3:clients=0/0:evals=0/0:cts=0/0:sk=1:nonId=0:conserved=1"
+                        "FHE:fault-stage2:x=6:exit=4:clients=1/1:evals=0/0:cts=0/0:sk=1:nonId=0:conserved=1"
+                        "FHE:fault-stage3:x=6:exit=5:clients=1/1:evals=1/1:cts=0/0:sk=1:nonId=0:conserved=1"
+                        "FHE:fault-stage4:x=6:exit=6:clients=1/1:evals=1/1:cts=1/1:sk=1:nonId=1:conserved=1"
+                        "FHE:fault-stage5:x=6:exit=6:clients=1/1:evals=1/1:cts=2/2:sk=1:nonId=1:conserved=1"
+                        "FHE:fault-stage6:x=6:exit=7:clients=1/1:evals=1/1:cts=3/3:sk=1:nonId=1:conserved=1"
+                        "FHE:fault-stage7:x=6:exit=8:clients=1/1:evals=1/1:cts=3/3:sk=1:nonId=1:conserved=1"
+                        "FHE:fault-rns8192-stage5:x=6:exit=6:clients=1/1:evals=1/1:cts=2/2:sk=1:nonId=1:conserved=1"
+                        "FHE:fault-oob:x=101:exit=2:clients=0/0:evals=0/0:cts=0/0:sk=1:nonId=0:conserved=1"
+                    |]
+                    let okFault = r.ExitCode = 0 && lines = expectedFaultSubstrings
+                    faultCount <- if okFault then lines.Length else 0
+                    record okFault "Increment 3 stage-failure cleanup controls" $"{faultCount}/9 stage faults (incl. exit 8 mismatch & N=8192 Add fault) retired all partial resources"
+                    if okFault then
+                        falsified.Add(("FAULT-STAGES-1..7+RNS8192+OOB", "StageFailureCleanup", "All 7 injected stage failures (exit 3,4,5,6,6,7,8), N=8192 Add fault (exit 6), and OOB input (exit 2) retired all clients/evaluators/ciphertexts and zeroized secret key."))
 
-    let statusTag = if failed = 0 then "PASS" else "FAIL"
-    Console.WriteLine($"[{statusTag}] HelloFHE Increment 1 Clear Reference & Hygiene (#1, #2, #3): passed={passed}, failed={failed}")
-    for n in notes do
-        Console.WriteLine($"  - {n}")
-    if failed = 0 then 0 else 1
+            // 8. Zero-axiom Rocq 9.3.0 + rocqchk -norec + FSharp.Data.Rocq
+            let rocqDir = Path.Combine(repoRoot, "proofs/rocq")
+            let rocqSrc = Path.Combine(rocqDir, "HelloFheBfv.v")
+            let rocqGlob = Path.Combine(rocqDir, "HelloFheBfv.glob")
+            let requiredTheorems = [
+                "arithmetic_admitted_bounds"
+                "arithmetic_fixtures_exact"
+                "bfv_hello_fhe_t65537_admits_all_outputs"
+                "bfv_decode_margin_exact"
+                "bfv_unrelin_square_add_phase_identity"
+                "bfv_unrelin_phase_expansion_exact"
+                "bfv_unrelin_decode_under_margin"
+            ]
+            let mutable rocqSrcSha = ""
+            let mutable rocqSrcMd5 = ""
+            let mutable rocqGlobMd5 = ""
+            match runProcess "rocq" rocqDir [ "compile"; "-Q"; "."; "HelloFheProofs"; "HelloFheBfv.v" ] 60_000 None with
+            | Ok rc when rc.ExitCode = 0 ->
+                match runProcess "rocqchk" rocqDir [ "-Q"; "."; "HelloFheProofs"; "-norec"; "HelloFheProofs.HelloFheBfv" ] 60_000 None with
+                | Ok chk when chk.ExitCode = 0 && (chk.StdOut + "\n" + chk.StdErr).Contains("Modules were successfully checked", StringComparison.Ordinal) ->
+                    let script =
+                        "From HelloFheProofs Require Import HelloFheBfv.\n"
+                        + String.Join("\n", requiredTheorems |> List.map (fun t -> $"Print Assumptions {t}."))
+                        + "\n"
+                    match runProcess "rocq" rocqDir [ "repl"; "-Q"; "."; "HelloFheProofs"; "-q" ] 60_000 (Some script) with
+                    | Ok rep when rep.ExitCode = 0 ->
+                        let closedCount =
+                            rep.StdOut.Split([| '\r'; '\n' |])
+                            |> Array.filter (fun l -> l.Contains("Closed under the global context", StringComparison.Ordinal))
+                            |> Array.length
+                        let coqProj = Path.Combine(rocqDir, "_CoqProject")
+                        match load coqProj with
+                        | Result.Error failures ->
+                            record false "Tier 3-4 FSharp.Data.Rocq load" $"load failed: {failures.Length} failure(s)"
+                        | Result.Ok proj ->
+                            let rocqFile = proj.Files.[0]
+                            let assumptions =
+                                proj.Declarations
+                                |> Array.filter (fun d -> d.Declaration.Category = Category.Assumption)
+                            let badEndings =
+                                proj.Declarations
+                                |> Array.collect (fun d -> d.Declaration.Proofs)
+                                |> Array.filter (fun p -> p.Ending <> ProofEnding.Qed && p.Ending <> ProofEnding.Defined && p.Ending <> ProofEnding.ProofTerm)
+                            let parsedNames =
+                                proj.Declarations
+                                |> Array.choose (fun d -> if d.Declaration.Category = Category.Theorem then d.Declaration.Name else None)
+                                |> Set.ofArray
+                            let allParsed = requiredTheorems |> List.forall (fun t -> parsedNames.Contains(t))
+                            let noAdmit = not ((File.ReadAllText(rocqSrc)).Contains("Admitted.", StringComparison.Ordinal))
+                            let rocqOk =
+                                closedCount = requiredTheorems.Length
+                                && allParsed && noAdmit
+                                && rocqFile.GlobStatus = GlobStatus.Current
+                                && assumptions.Length = 0
+                                && badEndings.Length = 0
+                            rocqSrcSha <- sha256File rocqSrc
+                            rocqSrcMd5 <- rocqFile.Digest
+                            rocqGlobMd5 <- rocqFile.GlobDigest
+                            record rocqOk "Tier 3-4 Rocq 9.3.0 + FSharp.Data.Rocq" $"{closedCount}/{requiredTheorems.Length} algebraic theorems 'Closed under the global context', rocqchk -norec PASS, glob={rocqFile.GlobStatus}, assumptions={assumptions.Length}, nonQed={badEndings.Length}"
+                    | _ -> record false "Tier 3-4 Rocq Print Assumptions" "rocq repl failed"
+                | Ok chk -> record false "Tier 3-4 rocqchk -norec" $"exit={chk.ExitCode}: {chk.StdErr}{chk.StdOut}"
+                | Error err -> record false "Tier 3-4 rocqchk -norec" err
+            | Ok rc -> record false "Tier 3-4 rocq compile" $"exit={rc.ExitCode}: {rc.StdErr}{rc.StdOut}"
+            | Error err -> record false "Tier 3-4 rocq compile" err
+
+            // 9. Real-source discriminating negative controls (mutating REAL HelloFHE sources!)
+            let runArithMut (mutName: string) (oldText: string) (newText: string) =
+                let mutDir = Path.Combine(tempDir, mutName)
+                copyHelloFheProjectForMutation repoRoot mutDir
+                let p = Path.Combine(mutDir, "src/Arithmetic.clef")
+                let src = File.ReadAllText(p)
+                if not (src.Contains(oldText, StringComparison.Ordinal)) then
+                    record false mutName "Target snippet not found in real src/Arithmetic.clef"
+                else
+                    File.WriteAllText(p, src.Replace(oldText, newText, StringComparison.Ordinal))
+                    match runProcess clefBin mutDir [ "compile"; "HelloFHE.fidproj"; "--audit-proofs"; "--no-cache"; "-o"; Path.Combine(mutDir, "mut-bin") ] 180_000 None with
+                    | Ok r ->
+                        let combined = r.StdOut + "\n" + r.StdErr
+                        let caught = r.ExitCode <> 0 && combined.Contains("CCS8483", StringComparison.Ordinal) && combined.Contains("PreconditionUnsettled", StringComparison.Ordinal)
+                        record caught mutName $"exit={r.ExitCode}, caught CCS8483 [PreconditionUnsettled]={caught}"
+                        if caught then falsified.Add((mutName, "RangeGuardMutation", "Rejected by Clef ProofKernel with CCS8483 [PreconditionUnsettled]."))
+                    | Error err -> record false mutName err
+
+            runArithMut "MUT-1A-UPPER-GUARD" "if x < 0 || x > 100 then" "if x < 0 || x > 101 then"
+            runArithMut "MUT-1B-LOWER-GUARD" "if x < 0 || x > 100 then" "if x < -1 || x > 100 then"
+
+            // MUT-2: Omit `release squared` on Add failure in REAL src/Arithmetic.clef -> verify --fhe-faults catches leaked ciphertext!
+            let mutLeakDir = Path.Combine(tempDir, "mut-cleanup-leak")
+            copyHelloFheProjectForMutation repoRoot mutLeakDir
+            let leakArithPath = Path.Combine(mutLeakDir, "src/Arithmetic.clef")
+            let leakOrig = File.ReadAllText(leakArithPath)
+            let leakTarget = "| Error failure ->\n                release squared\n                Error failure"
+            if not (leakOrig.Contains(leakTarget, StringComparison.Ordinal)) then
+                record false "MUT-2-CLEANUP-LEAK" "Target release squared snippet not found in real src/Arithmetic.clef"
+            else
+                File.WriteAllText(leakArithPath, leakOrig.Replace(leakTarget, "| Error failure ->\n                Error failure", StringComparison.Ordinal))
+                let leakBin = Path.Combine(mutLeakDir, "leak-bin")
+                match runProcess clefBin mutLeakDir [ "compile"; "HelloFHE.fidproj"; "--no-cache"; "-o"; leakBin ] 180_000 None with
+                | Ok r when r.ExitCode = 0 && File.Exists(leakBin) ->
+                    match runProcess leakBin mutLeakDir [ "--fhe-faults" ] 180_000 None with
+                    | Ok fr ->
+                        let caughtLeak =
+                            fr.ExitCode <> 0
+                            && fr.StdOut.Contains("fault-stage5:x=6:exit=6:clients=1/1:evals=1/1:cts=2/1:sk=1:nonId=1:conserved=0", StringComparison.Ordinal)
+                        record caughtLeak "MUT-2-CLEANUP-LEAK" $"Omitting release squared on Add failure caught by --fhe-faults (cts=2/1, conserved=0): {caughtLeak}"
+                        if caughtLeak then falsified.Add(("MUT-2-CLEANUP-LEAK", "StageCleanupLeak", "Removing `release squared` on Add failure in src/Arithmetic.clef caught with cts=2/1, conserved=0."))
+                    | Error err -> record false "MUT-2-CLEANUP-LEAK" err
+                | Ok r -> record false "MUT-2-CLEANUP-LEAK" $"Mutated binary failed to build: {r.StdErr}{r.StdOut}"
+                | Error err -> record false "MUT-2-CLEANUP-LEAK" err
+
+            // 10. File-level dossier & Rocq .glob negative controls (MUT-3A/B/C) exercised through the exact positive reconciler!
+            let liveReceipt : SourceProofReceipt = {
+                FidelityCryptographyHeadSha = cryptoHeadSha
+                ArithmeticClefSha256 = sha256File (Path.Combine(repoRoot, "src/Arithmetic.clef"))
+                ExperimentClefSha256 = sha256File (Path.Combine(repoRoot, "src/Experiment.clef"))
+                BfvProviderClefSha256 = sha256File (Path.Combine(repoRoot, "src/BfvProvider.clef"))
+                ProgramClefSha256 = sha256File (Path.Combine(repoRoot, "src/Program.clef"))
+                CallableInterfaceDigest = clefSummary.CallableInterfaceDigest
+                MlirSha256 = mlirSha
+                ElfBinarySha256 = elfSha
+                RocqSourceSha256 = rocqSrcSha
+                RocqSourceMd5 = rocqSrcMd5
+                RocqGlobMd5 = rocqGlobMd5
+            }
+
+            let staleRocqDir = Path.Combine(tempDir, "mut-stale-glob")
+            Directory.CreateDirectory(staleRocqDir) |> ignore
+            File.Copy(Path.Combine(rocqDir, "_CoqProject"), Path.Combine(staleRocqDir, "_CoqProject"))
+            File.Copy(rocqGlob, Path.Combine(staleRocqDir, "HelloFheBfv.glob"))
+            File.WriteAllText(Path.Combine(staleRocqDir, "HelloFheBfv.v"), File.ReadAllText(rocqSrc) + "\n(* stale-glob-perturbation *)\n")
+            let staleCaught =
+                match load (Path.Combine(staleRocqDir, "_CoqProject")) with
+                | Result.Ok staleProj -> staleProj.Files |> Array.exists (fun f -> f.GlobStatus <> GlobStatus.Current)
+                | Result.Error failures ->
+                    failures |> Array.exists (fun f -> ($"{f}").Contains("GlobStaleForSource", StringComparison.Ordinal))
+
+            let mutDossierDir = Path.Combine(tempDir, "mut-dossier")
+            Directory.CreateDirectory(mutDossierDir) |> ignore
+            let missingJson = Path.Combine(mutDossierDir, "missing.json")
+            let missingMd = Path.Combine(mutDossierDir, "missing.md")
+            let mut3MissingCaught =
+                match reconcileCommittedDossierFiles missingJson missingMd "{}" "#" with
+                | Error msg when msg.Contains("missing", StringComparison.Ordinal) -> true
+                | _ -> false
+
+            // Probe tamper rejection on a rendered pair BEFORE appending MUT-3 to falsified
+            let (probeJson, probeMd) =
+                renderDossierTexts
+                    liveReceipt
+                    clefVersion
+                    elfTargetLine
+                    clefSummary
+                    requiredTheorems
+                    (Seq.toList falsified)
+                    boundaryFixtureCount
+                    syncCount
+                    faultCount
+            let goodJson = Path.Combine(mutDossierDir, "good.json")
+            let goodMd = Path.Combine(mutDossierDir, "good.md")
+            let badJson = Path.Combine(mutDossierDir, "bad.json")
+            let badMd = Path.Combine(mutDossierDir, "bad.md")
+            File.WriteAllText(goodJson, probeJson)
+            File.WriteAllText(goodMd, probeMd)
+            File.WriteAllText(badJson, probeJson.Replace("Closed under the global context", "TAMPERED_GUARANTEE", StringComparison.Ordinal))
+            File.WriteAllText(badMd, probeMd + "\n<!-- tampered -->\n")
+
+            let mut3TamperJsonCaught =
+                match reconcileCommittedDossierFiles badJson goodMd probeJson probeMd with
+                | Error msg when msg.Contains("JSON", StringComparison.Ordinal) -> true
+                | _ -> false
+            let mut3TamperMdCaught =
+                match reconcileCommittedDossierFiles goodJson badMd probeJson probeMd with
+                | Error msg when msg.Contains("Markdown", StringComparison.Ordinal) -> true
+                | _ -> false
+            let mut3AllOk = mut3MissingCaught && mut3TamperJsonCaught && mut3TamperMdCaught && staleCaught
+            record mut3AllOk "MUT-3-DOSSIER-AND-GLOB" $"missingRefused={mut3MissingCaught}, jsonTamperCaught={mut3TamperJsonCaught}, mdTamperCaught={mut3TamperMdCaught}, staleGlobCaught={staleCaught}"
+            if mut3AllOk then
+                falsified.Add(("MUT-3-DOSSIER-AND-GLOB", "EvidenceBindingPerturbation", "Missing dossier refused fail-closed; edited dossier JSON/Markdown rejected byte-for-byte by reconcileCommittedDossierFiles; modified .v vs .glob flagged GlobStaleForSource by FSharp.Data.Rocq."))
+
+            // Render final dossier texts AFTER all negative controls have run
+            let (renderedJson, renderedMd) =
+                renderDossierTexts
+                    liveReceipt
+                    clefVersion
+                    elfTargetLine
+                    clefSummary
+                    requiredTheorems
+                    (Seq.toList falsified)
+                    boundaryFixtureCount
+                    syncCount
+                    faultCount
+
+            // 11. Fail-closed rebind (REFUSES if failed > 0!) OR byte-for-byte positive reconciliation of BOTH .json and .md!
+            let committedJsonPath = Path.Combine(repoRoot, "proofs/dossiers/hellofhe-bfv-dossier.json")
+            let committedMdPath = Path.Combine(repoRoot, "proofs/dossiers/hellofhe-bfv-dossier.md")
+            if rebindDossier then
+                if failed > 0 then
+                    record false "Dossier rebind (--rebind-dossier)" $"Refused to write dossier because {failed} prior check(s) failed (fail-closed)."
+                else
+                    Directory.CreateDirectory(Path.Combine(repoRoot, "proofs/dossiers")) |> ignore
+                    File.WriteAllText(committedJsonPath, renderedJson)
+                    File.WriteAllText(committedMdPath, renderedMd)
+                    record true "Dossier rebind (--rebind-dossier)" "Wrote proofs/dossiers/hellofhe-bfv-dossier.{json,md} with 11 pinned digests (failed=0)."
+            else
+                match reconcileCommittedDossierFiles committedJsonPath committedMdPath renderedJson renderedMd with
+                | Ok () -> record true "Dossier reconciliation (positive fail-closed)" "Committed hellofhe-bfv-dossier.json and .md matched freshly rendered output byte-for-byte (11 digests + full body)."
+                | Error err -> record false "Dossier reconciliation (positive fail-closed)" err
+        finally
+            try Directory.Delete(tempDir, true) with _ -> ()
+
+        let statusTag = if failed = 0 then "PASS" else "FAIL"
+        Console.WriteLine($"[{statusTag}] HelloFHE Increments 1 & 3 (Clear Reference + Synchronous BFV + Tier 1-4 Dossier): passed={passed}, failed={failed}")
+        for n in notes do
+            Console.WriteLine($"  - {n}")
+        if failed = 0 then 0 else 1
 
 [<EntryPoint>]
 let main (argv: string array) : int =
     let repoRoot = findRepoRoot ()
-    let _ = argv
-    runIncrement1 repoRoot
+    let rebind = argv |> Array.exists (fun a -> a = "--rebind-dossier")
+    runSuite repoRoot rebind

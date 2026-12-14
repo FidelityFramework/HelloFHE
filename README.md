@@ -6,15 +6,18 @@ The cryptographic implementation resides in first-party Pure-NTU Clef within [Fi
 
 ## Source
 
-The source defines the checked clear reference and the synchronous encrypt/evaluate/decrypt flow with explicit resource retirement.
+The source defines the checked clear reference, the synchronous first-party BFV provider (`N=8192, t=65537` 4-limb BEHZ RNS and `N=256` scalar baseline), and the Tier 1-4 validation dossier.
 
 | File | Responsibility |
 | --- | --- |
 | [src/Arithmetic.clef](src/Arithmetic.clef) | Input admission (`0..100`), Tier 2 bounds, and shared square/add sequence |
-| [src/Protocol.clef](src/Protocol.clef) | Local client/evaluator call surfaces and message boundary shapes |
+| [src/Protocol.clef](src/Protocol.clef) | Local client/evaluator call surfaces (`FHE-ADL-S03`) and message boundary shapes |
 | [src/Experiment.clef](src/Experiment.clef) | Synchronous encrypted flow and resource retirement |
-| [src/Program.clef](src/Program.clef) | Checked CLI entry point (`--check-boundaries`, `--eval <int>`, default `6 -> 42`) |
-| [HelloFHE.fidproj](HelloFHE.fidproj) | Console project and ordered source files |
+| [src/BfvProvider.clef](src/BfvProvider.clef) | First-party `Fidelity.Cryptography.Fhe` BFV provider (admitted `N=8192` BEHZ RNS + `N=256` scalar) |
+| [src/Program.clef](src/Program.clef) | Checked CLI entry point (`--check-boundaries`, `--eval <int>`, `--fhe-sync`, `--fhe-faults`, default `6 -> 42`) |
+| [HelloFHE.fidproj](HelloFHE.fidproj) | Executable project manifest and ordered source files |
+| [proofs/rocq/HelloFheBfv.v](proofs/rocq/HelloFheBfv.v) | Zero-axiom Rocq 9.3.0 proof auditor (bounds, degree-2 BFV algebra, lifecycle conservation) |
+| [proofs/dossiers/hellofhe-bfv-dossier.md](proofs/dossiers/hellofhe-bfv-dossier.md) | Reconciled Substantiation Dossier (`Open`, `Falsified`, `Checks`, `Guarantees`, `RestsOn`, `CORRESPONDENCE`) |
 | [tests/HelloFHE.Validation](tests/HelloFHE.Validation/HelloFHE.Validation.fsproj) | Typed `.NET` validation harness run under Bozzetto leases |
 
 The admitted clear input range is `0..100`, with results in `0..10100`.
@@ -35,6 +38,6 @@ All project design documents and architectural rulings live in the [HelloFHE Wik
 
 ## Working with Composer and Bozzetto
 
-`HelloFHE.fidproj` targets a 64-bit native executable (`[platform] word_size = 64`). Source order is arithmetic, protocol, experiment, entry point.
+`HelloFHE.fidproj` targets a 64-bit native executable (`[platform] word_size = 64`) linked against sibling `Fidelity.Cryptography.Fhe`. Source order is arithmetic, protocol, experiment, BFV provider, entry point.
 
-Run builds (`clef build HelloFHE.fidproj`) and `.NET` validation suites (`dotnet run --project tests/HelloFHE.Validation`) in this primary checkout under a Bozzetto lease. Keep scratch fixtures, logs, and generated artifacts under ignored `build/`.
+Run builds (`clef compile HelloFHE.fidproj`) and `.NET` validation suites (`dotnet run --project tests/HelloFHE.Validation`) in this primary checkout under a Bozzetto lease. Keep scratch fixtures, logs, and generated artifacts under ignored `build/`.

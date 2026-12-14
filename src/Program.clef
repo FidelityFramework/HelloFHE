@@ -1,6 +1,7 @@
 module HelloFHE.Program
 
 open HelloFHE.Arithmetic
+open HelloFHE.BfvProvider
 
 // Strict signed decimal parser: admits optional leading '-' followed by 1..10 ASCII digits.
 let parseStrictInt (s: string) : int option =
@@ -50,10 +51,72 @@ let runBoundaryChecks () : int =
         | _ -> false
     if ok then 0 else 1
 
+let formatSummary (tag: string) (x: int) (s: BfvRunSummary) : string =
+    let sk = if s.SecretKeyDestroyed then 1 else 0
+    let ni = if s.NonIdentityCiphertextObserved then 1 else 0
+    let ok = if s.AllResourcesConserved then 1 else 0
+    $"FHE:{tag}:x={x}:exit={s.ExitCode}:clients={s.ClientsCreated}/{s.ClientsReleased}:evals={s.EvalsCreated}/{s.EvalsReleased}:cts={s.CtsCreated}/{s.CtsReleased}:sk={sk}:nonId={ni}:conserved={ok}"
+
+let runFheSync () : int =
+    let mutable allOk = true
+    let xs : int array = [ 0; 6; 100 ]
+    let mutable i = 0
+    while i < xs.Length do
+        let x = xs.[i]
+        let sRnsPk = BfvProvider.runRns8192Sync true (11 + i) 0 x
+        Console.writeln (formatSummary "rns8192-pk" x sRnsPk)
+        if sRnsPk.ExitCode <> 0 || not sRnsPk.AllResourcesConserved || not sRnsPk.NonIdentityCiphertextObserved || sRnsPk.CtsCreated <> 3 then
+            allOk <- false
+
+        let sRnsSk = BfvProvider.runRns8192Sync false (21 + i) 0 x
+        Console.writeln (formatSummary "rns8192-sk" x sRnsSk)
+        if sRnsSk.ExitCode <> 0 || not sRnsSk.AllResourcesConserved || not sRnsSk.NonIdentityCiphertextObserved || sRnsSk.CtsCreated <> 3 then
+            allOk <- false
+
+        let sScPk = BfvProvider.runScalar256Sync true (31 + i) 0 x
+        Console.writeln (formatSummary "scalar256-pk" x sScPk)
+        if sScPk.ExitCode <> 0 || not sScPk.AllResourcesConserved || not sScPk.NonIdentityCiphertextObserved || sScPk.CtsCreated <> 3 then
+            allOk <- false
+
+        let sScSk = BfvProvider.runScalar256Sync false (41 + i) 0 x
+        Console.writeln (formatSummary "scalar256-sk" x sScSk)
+        if sScSk.ExitCode <> 0 || not sScSk.AllResourcesConserved || not sScSk.NonIdentityCiphertextObserved || sScSk.CtsCreated <> 3 then
+            allOk <- false
+        i <- i + 1
+    if allOk then 0 else 1
+
+let runFheFaults () : int =
+    // Stage-failure cleanup controls: stages 1..7 -> expected Experiment.run exit codes [3; 4; 5; 6; 6; 7; 8]
+    let expectedExits : int array = [ 0; 3; 4; 5; 6; 6; 7; 8 ]
+    let mutable allOk = true
+    let mutable stage = 1
+    while stage <= 7 do
+        let expExit = expectedExits.[stage]
+        let s = BfvProvider.runScalar256Sync true (70 + stage) stage 6
+        Console.writeln (formatSummary $"fault-stage{stage}" 6 s)
+        if s.ExitCode <> expExit || not s.AllResourcesConserved then
+            allOk <- false
+        stage <- stage + 1
+    // Also verify Add-stage failure cleanup directly on the admitted N=8192 BEHZ RNS profile
+    let sRnsAddFail = BfvProvider.runRns8192Sync true 85 5 6
+    Console.writeln (formatSummary "fault-rns8192-stage5" 6 sRnsAddFail)
+    if sRnsAddFail.ExitCode <> 6 || sRnsAddFail.CtsCreated <> 2 || not sRnsAddFail.AllResourcesConserved then
+        allOk <- false
+    // Also verify out-of-range input (101) rejects at entry with exit 2 and 0 resources allocated
+    let sOob = BfvProvider.runScalar256Sync true 99 0 101
+    Console.writeln (formatSummary "fault-oob" 101 sOob)
+    if sOob.ExitCode <> 2 || sOob.ClientsCreated <> 0 || not sOob.AllResourcesConserved then
+        allOk <- false
+    if allOk then 0 else 1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     if argv.Length = 1 && argv.[0] = "--check-boundaries" then
         runBoundaryChecks ()
+    elif argv.Length = 1 && argv.[0] = "--fhe-sync" then
+        runFheSync ()
+    elif argv.Length = 1 && argv.[0] = "--fhe-faults" then
+        runFheFaults ()
     elif argv.Length = 2 && argv.[0] = "--eval" then
         match parseStrictInt argv.[1] with
         | None ->
@@ -68,18 +131,14 @@ let main (argv: string array) : int =
                 Console.writeln "RESULT:None"
                 2
     elif argv.Length = 0 then
-        // Default clear-reference smoke example, not an encryption demonstration.
-        match Arithmetic.calculate 6 with
-        | Some answer ->
-            if answer = 42 then
-                Console.writeln "HelloFHE reference: 6 * 6 + 6 = 42"
-                0
-            else
-                Console.writeln "HelloFHE reference: unexpected result"
-                1
-        | None ->
-            Console.writeln "HelloFHE reference: input outside 0..100"
-            2
+        // Default synchronous BFV greeting over admitted N=8192 BEHZ RNS (6 -> 42).
+        let s = BfvProvider.runRns8192Sync true 7 0 6
+        if s.ExitCode = 0 && s.AllResourcesConserved && s.NonIdentityCiphertextObserved then
+            Console.writeln "HelloFHE BFV (N=8192, t=65537): 6 * 6 + 6 = 42"
+            0
+        else
+            Console.writeln $"HelloFHE BFV failed: exit={s.ExitCode}"
+            1
     else
-        Console.writeln "Usage: hellofhe-reference [--check-boundaries | --eval <int>]"
+        Console.writeln "Usage: hellofhe-reference [--check-boundaries | --eval <int> | --fhe-sync | --fhe-faults]"
         2

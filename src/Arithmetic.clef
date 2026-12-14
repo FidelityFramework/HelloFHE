@@ -43,14 +43,14 @@ module Arithmetic =
         prove (0 <= sq && sq <= 10000)
         sq + x
 
-    // Checked clear entry point: admits x in [0, 100], returning Some(x*x+x) in [0, 10100]
-    // via the shared polynomial sequence, or None outside [0, 100].
-    // Clear operations use the same polynomial; no encryption is simulated.
+    // Checked clear entry point: admits x in [0, 100], returning the Tier-2-contracted
+    // value verified to agree with the shared polynomial sequence, or None outside [0, 100].
     let calculate (x: int) : int option =
         if x < 0 || x > 100 then
             None
         else
-            let _verified = calculateAdmitted x
+            let verified = calculateAdmitted x
             match polynomial squareClear addClear releaseClear x with
-            | Ok answer -> Some answer
+            | Ok answer ->
+                if answer = verified then Some verified else None
             | Error _ -> None
