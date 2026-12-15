@@ -1,0 +1,582 @@
+///{ Interactive Native Clef TUI for HelloFHE (Increment 6, #6).
+     Uses Clef.Terminal (TermFrame, KeyChord, double-buffered ANSI diff) + thin POSIX TTY/SIGWINCH loop.
+     Prompt-first UX: asks the user for ANY integer or comma-separated SIMD batch (zero hard-coding).
+     Production binary ONLY — zero test-only decryption-reaction oracle code linked (B2).
+     Modes:
+       - `hellofhe-tui [--worker-bin <path>] [--worker-unix <sock> --worker-pub <pub>] [--client-fndsa-basis <p> --worker-fndsa-basis <p>] [--degree 8192|256]`
+       - `hellofhe-tui --snapshot <inputText> [--worker-bin <path>] [--degree 8192|256]`
+}///
+module HelloFHE.TuiMain
+
+open Clef.Terminal.Key
+open Clef.Terminal.Frame
+open HelloFHE.Protocol
+open HelloFHE.BareWireEnvelope
+open HelloFHE.PosixIpc
+open HelloFHE.TuiSession
+
+// =========================================================================
+// POSIX Raw TTY, SIGWINCH, and Responsive Terminal Sizing
+// =========================================================================
+
+let writeLe16 (buf: int array) (off: int) (v: int) : unit =
+    buf.[off] <- v &&& 255
+    buf.[off + 1] <- (v >>> 8) &&& 255
+
+let readLe16 (buf: int array) (off: int) : int =
+    (buf.[off] &&& 255) ||| ((buf.[off + 1] &&& 255) <<< 8)
+
+let installSignalFd () : int =
+    let mask : int array = Array.zeroCreate 128
+    let oldMask : int array = Array.zeroCreate 128
+    if ipc_sigemptyset mask <> 0 then -1
+    elif ipc_sigaddset mask SIGINT <> 0 then -1
+    elif ipc_sigaddset mask SIGTERM <> 0 then -1
+    elif ipc_sigaddset mask SIGWINCH <> 0 then -1
+    elif ipc_sigprocmask SIG_BLOCK mask oldMask <> 0 then -1
+    else ipc_signalfd (-1) mask (SFD_NONBLOCK ||| SFD_CLOEXEC)
+
+let drainSignals (sigFd: int) (winchOut: int array) : int =
+    if sigFd < 0 then 0
+    else
+        let info : int array = Array.zeroCreate 128
+        let mutable exitCode = 0
+        let mutable more = true
+        let mutable guard = 0
+        while more && guard < 32 do
+            let n = ipc_read sigFd info 128
+            if n >= 4 then
+                let sigNo = readU32Le info 0
+                if sigNo = SIGTERM then exitCode <- 143
+                elif sigNo = SIGINT && exitCode = 0 then exitCode <- 130
+                elif sigNo = SIGWINCH && winchOut.Length >= 1 then winchOut.[0] <- 1
+            else
+                more <- false
+            guard <- guard + 1
+        exitCode
+
+let pollTtyAndSig (stdinFd: int) (sigFd: int) (timeoutMs: int) (flagsOut: int array) : int =
+    flagsOut.[0] <- 0
+    flagsOut.[1] <- 0
+    let fds : int array = Array.zeroCreate 16
+    let _ = writeU32Le fds 0 stdinFd
+    writeLe16 fds 4 POLLIN
+    writeLe16 fds 6 0
+    let nfds = if sigFd >= 0 then 2 else 1
+    if sigFd >= 0 then
+        let _ = writeU32Le fds 8 sigFd
+        writeLe16 fds 12 POLLIN
+        writeLe16 fds 14 0
+    let rc = ipc_poll fds nfds timeoutMs
+    if rc > 0 then
+        if (readLe16 fds 6 &&& 25) <> 0 then flagsOut.[0] <- 1
+        if nfds = 2 && (readLe16 fds 14 &&& 25) <> 0 then flagsOut.[1] <- 1
+    rc
+
+let enterRawTty (saved: int array) : bool =
+    if saved.Length < 60 then false
+    elif ipc_tcgetattr 0 saved <> 0 then false
+    else
+        let raw : int array = Array.zeroCreate 60
+        let mutable i = 0
+        while i < 60 do
+            raw.[i] <- saved.[i]
+            i <- i + 1
+        ipc_cfmakeraw raw
+        ipc_tcsetattr 0 TCSANOW raw = 0
+
+let leaveRawTty (saved: int array) : unit =
+    if saved.Length >= 60 then
+        let _ = ipc_tcsetattr 0 TCSANOW saved
+        ()
+
+let parseCprDims (buf: int array) (len: int) (dims: int array) : bool =
+    let mutable found = false
+    let mutable i = 0
+    while not found && i + 5 < len do
+        if (buf.[i] &&& 255) = 27 && (buf.[i + 1] &&& 255) = 91 then
+            let mutable j = i + 2
+            let mutable r = 0
+            let mutable rd = 0
+            while j < len && (buf.[j] &&& 255) >= 48 && (buf.[j] &&& 255) <= 57 && r < 10000 do
+                r <- r * 10 + ((buf.[j] &&& 255) - 48)
+                rd <- rd + 1
+                j <- j + 1
+            if rd > 0 && j < len && (buf.[j] &&& 255) = 59 then
+                j <- j + 1
+                let mutable c = 0
+                let mutable cd = 0
+                while j < len && (buf.[j] &&& 255) >= 48 && (buf.[j] &&& 255) <= 57 && c < 10000 do
+                    c <- c * 10 + ((buf.[j] &&& 255) - 48)
+                    cd <- cd + 1
+                    j <- j + 1
+                if cd > 0 && j < len && (buf.[j] &&& 255) = 82 then
+                    dims.[0] <- c
+                    dims.[1] <- r
+                    found <- true
+        i <- i + 1
+    found
+
+let queryTermSize (sigFd: int) : (int * int) =
+    let mutable cols = 100
+    let mutable rows = 28
+    if ipc_isatty 0 <> 0 && ipc_isatty 1 <> 0 then
+        if writeFdString 1 "\x1b[s\x1b[9999;9999H\x1b[6n\x1b[u" then
+            let acc : int array = Array.zeroCreate 128
+            let tmp : int array = Array.zeroCreate 64
+            let pf : int array = Array.zeroCreate 2
+            let dims : int array = Array.zeroCreate 2
+            let mutable total = 0
+            let mutable got = false
+            let mutable tries = 0
+            while not got && tries < 4 && total < 120 do
+                let rc = pollTtyAndSig 0 sigFd 35 pf
+                if rc > 0 && pf.[0] > 0 then
+                    let nr = ipc_read 0 tmp 64
+                    if nr > 0 then
+                        let mutable k = 0
+                        while k < nr && total < 128 do
+                            acc.[total] <- tmp.[k]
+                            total <- total + 1
+                            k <- k + 1
+                        if parseCprDims acc total dims then got <- true
+                    else tries <- 4
+                else tries <- tries + 1
+            if got && dims.[0] >= 40 && dims.[1] >= 16 then
+                cols <- if dims.[0] > 220 then 220 else dims.[0]
+                rows <- if dims.[1] > 80 then 80 else dims.[1]
+    (cols, rows)
+
+// =========================================================================
+// ASCII-Safe Frame Rendering Helpers (Zero UTF-8 Cell Shifts)
+// =========================================================================
+
+let clipAscii (s: string) (maxW: int) : string =
+    if maxW <= 0 || s.Length = 0 then ""
+    else
+        let bs = String.toBytes s
+        let limit = if bs.Length < maxW then bs.Length else maxW
+        let out : int array = Array.zeroCreate limit
+        let mutable i = 0
+        while i < limit do
+            let b = bs.[i] &&& 255
+            out.[i] <- if b >= 32 && b <= 126 then b else 32
+            i <- i + 1
+        String.fromBytes out
+
+let createSafeFrame (cols: int) (rows: int) : TermFrame =
+    let c = if cols < 40 then 40 elif cols > 220 then 220 else cols
+    let r = if rows < 16 then 16 elif rows > 80 then 80 else rows
+    TermFrame.create c r
+
+let clearBackBuffer (frame: TermFrame) : unit =
+    let n = frame.BackRune.Length
+    let mutable i = 0
+    while i < n do
+        frame.BackRune.[i] <- 32
+        frame.BackFg.[i] <- COLOR_DEFAULT
+        frame.BackBg.[i] <- COLOR_DEFAULT
+        frame.BackAttr.[i] <- ATTR_NONE
+        frame.BackWide.[i] <- WIDE_NORMAL
+        i <- i + 1
+
+let drawAsciiBox (frame: TermFrame) (x: int) (y: int) (w: int) (h: int) (title: string) (borderFg: int) (titleFg: int) : unit =
+    if w >= 4 && h >= 3 then
+        TermFrame.drawBox frame x y w h (clipAscii title (w - 4)) borderFg titleFg
+
+let putLine (frame: TermFrame) (x: int) (y: int) (maxW: int) (s: string) (fg: int) (attr: int) : unit =
+    if maxW > 0 then
+        TermFrame.text frame x y (clipAscii s maxW) fg COLOR_DEFAULT attr
+
+let formatIntList (arr: int array) (maxItems: int) : string =
+    if arr.Length = 0 then "(none)"
+    else
+        let n = if arr.Length < maxItems then arr.Length else maxItems
+        let mutable s = ""
+        let mutable i = 0
+        while i < n do
+            if i > 0 then s <- s + ", "
+            s <- s + $"{arr.[i]}"
+            i <- i + 1
+        if arr.Length > maxItems then s <- s + $", ... ({arr.Length} lanes)"
+        s
+
+let formatMappingList (ins: int array) (outs: int array) (maxItems: int) : string =
+    let len = if ins.Length < outs.Length then ins.Length else outs.Length
+    if len = 0 then "(none)"
+    else
+        let n = if len < maxItems then len else maxItems
+        let mutable s = ""
+        let mutable i = 0
+        while i < n do
+            if i > 0 then s <- s + "  |  "
+            s <- s + $"{ins.[i]} -> {outs.[i]}"
+            i <- i + 1
+        if len > maxItems then s <- s + $"  (+{len - maxItems} more)"
+        s
+
+let renderHelloFheFrame (frame: TermFrame) (sess: ClientSession) (inputBuf: string) (statusBanner: string) : unit =
+    let cols = frame.Meta.[0]
+    let rows = frame.Meta.[1]
+    clearBackBuffer frame
+
+    let cCyan    = TermFrame.colorRgb 86 182 194
+    let cGold    = TermFrame.colorRgb 229 192 123
+    let cGreen   = TermFrame.colorRgb 152 195 121
+    let cRed     = TermFrame.colorRgb 224 108 117
+    let cBlue    = TermFrame.colorRgb 97 175 239
+    let cMagenta = TermFrame.colorRgb 198 120 221
+    let cWhite   = TermFrame.colorRgb 220 223 228
+    let cMuted   = TermFrame.colorRgb 127 132 142
+
+    let tr = sess.Trace
+
+    // 1. Header box (rows 0..2)
+    drawAsciiBox frame 0 0 cols 3 "HelloFHE Interactive TUI (Pure-NTU Clef BFV + BAREWire PQ Isolation)" cCyan cGold
+    let pqShort = if sess.ActivePqAlg = PQ_ALG_FN_DSA_512 then "FN-DSA-512" else "ML-DSA-65"
+    let hdrLine =
+        $"BFV N={sess.DegreeN} t=65537 (BEHZ RNS) | Epoch={sess.Epoch} | KeySet={sess.KeySetId} | PQ={pqShort} | Worker PID={sess.WorkerPid} (0 decrypt)"
+    putLine frame 2 1 (cols - 4) hdrLine cWhite ATTR_NONE
+
+    // 2. Interactive Input Prompt box (rows 3..5) — NEVER hard-coded!
+    drawAsciiBox frame 0 3 cols 3 "Live Bare Input Prompt (type ANY integer or comma-separated SIMD list, Enter to run)" cGold cGold
+    let promptLine =
+        if inputBuf.Length = 0 then
+            "x = _   (hint: type any number like 17, -5, 123, or 3, 6, 12, 42; press Enter on blank for 6)"
+        else
+            $"x = {inputBuf}_"
+    putLine frame 2 4 (cols - 4) promptLine (if inputBuf.Length = 0 then cMuted else cGreen) ATTR_BOLD
+
+    // 3. Two side-by-side main boxes: CLIENT vs EVALUATOR WORKER (rows 6 .. rows-9)
+    let splitH = if rows >= 24 then rows - 14 else (if rows >= 18 then 8 else 6)
+    let mainY = 6
+    let leftW = cols / 2
+    let rightX = leftW
+    let rightW = cols - leftW
+
+    // Left: CLIENT TRUST BOUNDARY
+    drawAsciiBox frame 0 mainY leftW splitH "CLIENT (Secret Key + Decrypt)" cBlue cBlue
+    let lw = leftW - 4
+    let mutable ly = mainY + 1
+    if tr.HasResult then
+        let modeStr = if tr.IsPackedSimd then $"Packed SIMD ({tr.BareInputs.Length} lanes in 1 CT)" else "Single Integer (Slot 0)"
+        let pqTag = if tr.PqAlgId = PQ_ALG_FN_DSA_512 then "FN-DSA-512" else "ML-DSA-65"
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"Mode:       {modeStr}" cWhite ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"Bare Input: {formatIntList tr.BareInputs 6}" cGold ATTR_BOLD; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"Clear Ref:  {formatIntList tr.ExpectedModT 6} (mod 65537)" cMuted ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw "Encrypted Input CT(x) sent on wire:" cCyan ATTR_BOLD; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"  c0[q0]:   {tr.InC0Preview}" cWhite ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"  c1[q0]:   {tr.InC1Preview}" cWhite ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then
+            let niTxt = if tr.NonIdentityObserved then "PASS (mask!=0)" else "FAIL"
+            putLine frame 2 ly lw $"  Non-Id:   {niTxt} | Enc: {tr.EncryptMicros} us" cGreen ATTR_NONE
+            ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"  Wire Req: {tr.WireRequestBytes} B | Dig: {tr.ReqDigestHex}.." cMuted ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw $"  PQ Sig:   {tr.ReqSigHex}.. ({pqTag})" cMagenta ATTR_NONE; ly <- ly + 1
+    else
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw "Ready to encrypt your bare input with Public-Key BFV." cWhite ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw "Secret key stays strictly inside this Client process." cMuted ATTR_NONE; ly <- ly + 1
+        if ly < mainY + splitH - 1 then putLine frame 2 ly lw "Type any integer(s) above and press Enter to begin." cGold ATTR_NONE; ly <- ly + 1
+
+    // Right: EVALUATOR WORKER PROCESS
+    let workerBorder = if tr.OutcomeCode = OUTCOME_OK then cMagenta else cRed
+    drawAsciiBox frame rightX mainY rightW splitH "EVALUATOR WORKER (Public Only / 0 Decrypt)" workerBorder workerBorder
+    let rw = rightW - 4
+    let mutable ry = mainY + 1
+    if tr.HasResult then
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"Process:    hellofhe-worker (PID {tr.WorkerPid})" cWhite ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Circuit:    f(x) = x*x + x (2-comp relin RNS)" cWhite ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then
+            let outCol = if tr.OutcomeCode = OUTCOME_OK then cGreen else cRed
+            putLine frame (rightX + 2) ry rw $"Gate:       Inv #{tr.InvocationId} | {tr.ActionKind} | {tr.OutcomeLabel}" outCol ATTR_BOLD
+            ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Processed Ciphertext CT(x*x + x) returned:" cCyan ATTR_BOLD; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  c0[q0]:   {tr.OutC0Preview}" cWhite ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  c1[q0]:   {tr.OutC1Preview}" cWhite ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  Eval:     {tr.WorkerEvalMicros} us | Resp: {tr.WireResponseBytes} B" cGold ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  Resp Dig: {tr.RespDigestHex}.." cMuted ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  Wrk Sig:  {tr.RespSigHex}.. (verified)" cMagenta ATTR_NONE; ry <- ry + 1
+    else
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"Connected to isolated hellofhe-worker (PID {sess.WorkerPid})." cWhite ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Links ONLY Fidelity.Cryptography.Fhe.Eval (0 decrypt)." cGreen ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Verifies PQ signature + epoch + replay before eval." cMuted ATTR_NONE; ry <- ry + 1
+
+    // 4. Bottom Box: WIRE AUDIT & DECRYPTED BARE OUTPUT (5 rows)
+    let resY = mainY + splitH
+    let resH = 5
+    let resBorder =
+        if not tr.HasResult then cCyan
+        elif tr.OutcomeCode <> OUTCOME_OK then cRed
+        elif tr.MatchesExpected then cGreen
+        else cRed
+    drawAsciiBox frame 0 resY cols resH "WIRE BOUNDARY & CLIENT DECRYPTED BARE RESULT" resBorder resBorder
+    if tr.HasResult then
+        let wireTxt = if tr.ZeroPlaintextOnWire then "ZERO plaintext on wire" else "WARNING"
+        let pqTxt = if tr.PqVerifiedBeforeDecrypt then "PQ VERIFIED before decrypt" else "UNVERIFIED"
+        putLine frame 2 (resY + 1) (cols - 4) $"Boundary:     {wireTxt} | {pqTxt} | Client Decrypt: {tr.DecryptMicros} us" cCyan ATTR_NONE
+        let bareLine =
+            if tr.OutcomeCode <> OUTCOME_OK then
+                $"Blocked:      {tr.OutcomeLabel} (no ciphertext decrypted; prior bare result preserved)"
+            else
+                $"Bare Output:  {formatMappingList tr.BareInputs tr.DecryptedOutputs 5}"
+        putLine frame 2 (resY + 2) (cols - 4) bareLine (if tr.OutcomeCode = OUTCOME_OK && tr.MatchesExpected then cGreen else cRed) ATTR_BOLD
+        putLine frame 2 (resY + 3) (cols - 4) $"Status:       {tr.StatusDetail}" cWhite ATTR_NONE
+    else
+        putLine frame 2 (resY + 1) (cols - 4) "Boundary:     Two-process AF_UNIX BAREWire channel active (zero plaintext crosses wire)" cCyan ATTR_NONE
+        putLine frame 2 (resY + 2) (cols - 4) "Bare Output:  (waiting for your input above)" cMuted ATTR_NONE
+        putLine frame 2 (resY + 3) (cols - 4) $"Status:       {statusBanner}" cWhite ATTR_NONE
+
+    // 5. Keybindings & Status Footer (bottom 3 rows)
+    let footY = resY + resH
+    if footY < rows then
+        putLine frame 1 footY (cols - 2) "Keys: [0-9,-,comma,Enter] Eval ANY input | [Up/Dn] +/-1 | [t] Tamper wire | [r] Replay | [e] Stale epoch" cGold ATTR_NONE
+    if footY + 1 < rows then
+        let sigHint = if sess.ClientId.HasFnDsa then "[s] Toggle ML-DSA/FN-DSA" else "[s] ML-DSA-65 active"
+        putLine frame 1 (footY + 1) (cols - 2) $"      [m] Toggle N=8192/256 | [g] Rotate key/epoch | {sigHint} | [q/Ctrl-C] Zeroize & Quit" cMuted ATTR_NONE
+    if footY + 2 < rows then
+        putLine frame 1 (footY + 2) (cols - 2) $"Log:  {statusBanner}" cWhite ATTR_NONE
+
+let writePlainFrameToFd (fd: int) (frame: TermFrame) : bool =
+    let cols = frame.Meta.[0]
+    let rows = frame.Meta.[1]
+    let mutable ok = true
+    let mutable y = 0
+    while y < rows && ok do
+        let lineBuf : int array = Array.zeroCreate (cols + 1)
+        let mutable x = 0
+        while x < cols do
+            let r = frame.BackRune.[y * cols + x]
+            lineBuf.[x] <-
+                if r >= 32 && r <= 126 then r
+                elif r = 0x2500 then 45  // horizontal line '-'
+                elif r = 0x2502 then 124 // vertical line '|'
+                elif r = 0x256D || r = 0x256E || r = 0x256F || r = 0x2570 || r = 0x250C || r = 0x2510 || r = 0x2514 || r = 0x2518 then 43 // corner '+'
+                else 32
+            x <- x + 1
+        lineBuf.[cols] <- 10
+        if not (writeFdExact fd lineBuf (cols + 1)) then ok <- false
+        y <- y + 1
+    ok
+
+let trimLastChar (s: string) : string =
+    let bs = String.toBytes s
+    if bs.Length <= 1 then ""
+    else String.fromBytes (readByteSlice bs 0 (bs.Length - 1))
+
+let appendChar (s: string) (ch: int) : string =
+    let bs = String.toBytes s
+    let out : int array = Array.zeroCreate (bs.Length + 1)
+    let mutable i = 0
+    while i < bs.Length do
+        out.[i] <- bs.[i]
+        i <- i + 1
+    out.[bs.Length] <- ch &&& 255
+    String.fromBytes out
+
+let runInteractiveTui (sess: ClientSession) : int =
+    if ipc_isatty 0 = 0 || ipc_isatty 1 = 0 then
+        let _ = writeFdString 2 "hellofhe-tui: interactive mode requires a TTY (use --snapshot <input> for headless capture)\n"
+        2
+    else
+        let sigFd = installSignalFd ()
+        let savedTerm : int array = Array.zeroCreate 60
+        if not (enterRawTty savedTerm) then
+            if sigFd >= 0 then let _ = ipc_close sigFd in ()
+            let _ = writeFdString 2 "hellofhe-tui: failed to enter raw TTY mode\n"
+            3
+        else
+            let _ = writeFdString 1 "\x1b[?1049h\x1b[?25l\x1b[2J\x1b[H"
+            let (initCols, initRows) = queryTermSize sigFd
+            let mutable curCols = initCols
+            let mutable curRows = initRows
+            let mutable frame = createSafeFrame curCols curRows
+            let outBuf : int array = Array.zeroCreate 262144
+            let outPos : int array = Array.zeroCreate 1
+            let inBuf : int array = Array.zeroCreate 128
+            let evBuf : int array = Array.zeroCreate 4
+            let pollFlags : int array = Array.zeroCreate 2
+            let winchFlags : int array = Array.zeroCreate 1
+            let mutable inputBuf = ""
+            let mutable statusBanner = "Ready - type any integer (or comma-separated list) and press Enter"
+            let mutable running = true
+            let mutable exitCode = 0
+
+            while running do
+                renderHelloFheFrame frame sess inputBuf statusBanner
+                outPos.[0] <- 0
+                let _ = TermFrame.renderDiff frame outBuf outPos
+                if outPos.[0] > 0 then
+                    if not (writeFdExact 1 outBuf outPos.[0]) then
+                        running <- false
+                        exitCode <- 6
+
+                let prc = pollTtyAndSig 0 sigFd 200 pollFlags
+                if prc > 0 then
+                    if pollFlags.[1] <> 0 then
+                        winchFlags.[0] <- 0
+                        let sigExit = drainSignals sigFd winchFlags
+                        if sigExit <> 0 then
+                            exitCode <- sigExit
+                            running <- false
+                        elif winchFlags.[0] <> 0 then
+                            let (nc, nr) = queryTermSize sigFd
+                            curCols <- nc
+                            curRows <- nr
+                            frame <- createSafeFrame nc nr
+                            let _ = writeFdString 1 "\x1b[2J\x1b[H"
+                            statusBanner <- $"Resized to {nc}x{nr}"
+
+                    if running && pollFlags.[0] > 0 then
+                        let nr = ipc_read 0 inBuf 128
+                        if nr <= 0 then
+                            running <- false
+                        else
+                            let mutable off = 0
+                            while running && off < nr && nr <= inBuf.Length do
+                                let rem = nr - off
+                                let consumed =
+                                    if off >= 0 && rem >= 0 && off + rem <= inBuf.Length && evBuf.Length >= 4 then
+                                        TermFrame.parseVtInput inBuf off rem evBuf
+                                    else 1
+                                let step = if consumed > 0 then consumed else 1
+                                if evBuf.[0] = EV_KEY && evBuf.[1] >= 0 then
+                                    let chord = evBuf.[1]
+                                    let mods = KeyChord.mods chord
+                                    let kind = KeyChord.kind chord
+                                    let payload = KeyChord.payload chord
+                                    if (mods &&& MOD_CTRL) <> 0 && payload = 99 then
+                                        exitCode <- 130
+                                        running <- false
+                                    elif kind = LK_CHARACTER && (payload = 113 || payload = 81) then // 'q'
+                                        running <- false
+                                    elif (kind = LK_EDITING && payload = KEY_BACKSPACE) || payload = 127 || payload = 8 then
+                                        inputBuf <- trimLastChar inputBuf
+                                    elif kind = LK_UI && payload = KEY_ESCAPE then
+                                        inputBuf <- ""
+                                        statusBanner <- "Input cleared"
+                                    elif (kind = LK_WHITESPACE && payload = KEY_ENTER) || payload = 13 || payload = 10 then
+                                        let toRun = if inputBuf.Length = 0 then "6" else inputBuf
+                                        if inputBuf.Length = 0 then inputBuf <- "6"
+                                        statusBanner <- $"Encrypting '{toRun}' and sending over BAREWire to worker PID {sess.WorkerPid}..."
+                                        renderHelloFheFrame frame sess inputBuf statusBanner
+                                        outPos.[0] <- 0
+                                        let _ = TermFrame.renderDiff frame outBuf outPos
+                                        let _ = writeFdExact 1 outBuf outPos.[0]
+                                        match evaluateUserInput sess toRun with
+                                        | Ok tr -> statusBanner <- tr.StatusDetail
+                                        | Error msg -> statusBanner <- $"Error: {msg}"
+                                    elif kind = LK_NAVIGATION && (payload = KEY_UP || payload = KEY_DOWN) then
+                                        let delta = if payload = KEY_UP then 1 else -1
+                                        let curVal =
+                                            match parseUserInputs (if inputBuf.Length = 0 then "6" else inputBuf) 1 with
+                                            | Ok arr -> arr.[0] + delta
+                                            | Error _ -> 6
+                                        inputBuf <- $"{curVal}"
+                                        match evaluateUserInput sess inputBuf with
+                                        | Ok tr -> statusBanner <- tr.StatusDetail
+                                        | Error msg -> statusBanner <- $"Error: {msg}"
+                                    elif kind = LK_CHARACTER && ((payload >= 48 && payload <= 57) || payload = 45 || payload = 44 || payload = 32) then
+                                        if inputBuf.Length < 48 then
+                                            inputBuf <- appendChar inputBuf payload
+                                    elif kind = LK_CHARACTER && payload = 116 then // 't' tamper
+                                        match runLiveNegativeControl sess 1 with
+                                        | Ok tr -> statusBanner <- tr.StatusDetail
+                                        | Error msg -> statusBanner <- msg
+                                    elif kind = LK_CHARACTER && payload = 114 then // 'r' replay
+                                        match runLiveNegativeControl sess 2 with
+                                        | Ok tr -> statusBanner <- tr.StatusDetail
+                                        | Error msg -> statusBanner <- msg
+                                    elif kind = LK_CHARACTER && payload = 101 then // 'e' stale epoch
+                                        match runLiveNegativeControl sess 3 with
+                                        | Ok tr -> statusBanner <- tr.StatusDetail
+                                        | Error msg -> statusBanner <- msg
+                                    elif kind = LK_CHARACTER && payload = 109 then // 'm' toggle N=8192/256
+                                        let nextN = if sess.DegreeN = 8192 then 256 else 8192
+                                        statusBanner <- $"Rotating BFV profile to N={nextN}..."
+                                        match rotateEpochAndKeys sess nextN sess.ActivePqAlg with
+                                        | Ok () -> statusBanner <- sess.Trace.StatusDetail
+                                        | Error msg -> statusBanner <- $"Rotate error: {msg}"
+                                    elif kind = LK_CHARACTER && payload = 103 then // 'g' rotate keypair & epoch
+                                        statusBanner <- "Generating fresh BFV keys and rotating epoch..."
+                                        match rotateEpochAndKeys sess sess.DegreeN sess.ActivePqAlg with
+                                        | Ok () -> statusBanner <- sess.Trace.StatusDetail
+                                        | Error msg -> statusBanner <- $"Rotate error: {msg}"
+                                    elif kind = LK_CHARACTER && payload = 115 then // 's' toggle PQ alg
+                                        if sess.ClientId.HasFnDsa then
+                                            let nextAlg = if sess.ActivePqAlg = PQ_ALG_ML_DSA_65 then PQ_ALG_FN_DSA_512 else PQ_ALG_ML_DSA_65
+                                            match rotateEpochAndKeys sess sess.DegreeN nextAlg with
+                                            | Ok () -> statusBanner <- sess.Trace.StatusDetail
+                                            | Error msg -> statusBanner <- $"PQ switch error: {msg}"
+                                        else
+                                            statusBanner <- "ML-DSA-65 active (pass --client-fndsa-basis and --worker-fndsa-basis for FN-DSA-512)"
+                                off <- off + step
+
+            let _ = writeFdString 1 "\x1b[?25h\x1b[?1049l"
+            leaveRawTty savedTerm
+            if sigFd >= 0 then let _ = ipc_close sigFd in ()
+            exitCode
+
+let fileReadable (path: string) : bool =
+    match ipc_fopen path "rb" with
+    | None -> false
+    | Some fp ->
+        let _ = ipc_fclose fp
+        true
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    let mutable workerBin =
+        if fileReadable "./hellofhe-worker" then "./hellofhe-worker"
+        elif fileReadable "./bin/hellofhe-worker" then "./bin/hellofhe-worker"
+        else "./hellofhe-worker"
+    let mutable workerUnixOpt : option<string> = None
+    let mutable workerPubOpt : option<string> = None
+    let mutable clientFnDsaBasis = ""
+    let mutable workerFnDsaBasis = ""
+    let mutable snapshotInputOpt : option<string> = None
+    let mutable degreeN = 8192
+    let mutable i = 0
+    while i < argv.Length do
+        if argv.[i] = "--worker-bin" && i + 1 < argv.Length then
+            workerBin <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--worker-unix" && i + 1 < argv.Length then
+            workerUnixOpt <- Some argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--worker-pub" && i + 1 < argv.Length then
+            workerPubOpt <- Some argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--client-fndsa-basis" && i + 1 < argv.Length then
+            clientFnDsaBasis <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--worker-fndsa-basis" && i + 1 < argv.Length then
+            workerFnDsaBasis <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--snapshot" && i + 1 < argv.Length then
+            snapshotInputOpt <- Some argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--degree" && i + 1 < argv.Length then
+            if argv.[i + 1] = "256" then degreeN <- 256 else degreeN <- 8192
+            i <- i + 2
+        else
+            i <- i + 1
+
+    match startSession workerBin workerUnixOpt workerPubOpt clientFnDsaBasis workerFnDsaBasis degreeN PQ_ALG_ML_DSA_65 with
+    | Error msg ->
+        let _ = writeFdString 2 $"hellofhe-tui: failed to start session: {msg}\n"
+        1
+    | Ok sess ->
+        let rc =
+            match snapshotInputOpt with
+            | Some snapIn ->
+                let banner =
+                    match evaluateUserInput sess snapIn with
+                    | Ok tr -> tr.StatusDetail
+                    | Error msg -> $"Error: {msg}"
+                let frame = createSafeFrame 106 25
+                renderHelloFheFrame frame sess snapIn banner
+                if writePlainFrameToFd 1 frame then 0 else 1
+            | None ->
+                runInteractiveTui sess
+        closeSession sess
+        rc

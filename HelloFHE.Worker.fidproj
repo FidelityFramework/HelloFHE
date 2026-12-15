@@ -1,0 +1,30 @@
+[package]
+name = "HelloFHE.Worker"
+version = "0.2.0"
+description = "Strictly isolated HelloFHE BFV Evaluator Worker process (Increment 6, FHE-ADL-S03: zero secret key, zero decrypt linkage)"
+
+[compilation]
+target = "executable"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+Fidelity.Cryptography.Core = { path = "../Fidelity.Cryptography/src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Fidelity.Cryptography/src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Random = { path = "../Fidelity.Cryptography/src/Random/Fidelity.Cryptography.Random.fidproj" }
+Fidelity.Cryptography.Fhe.Eval = { path = "../Fidelity.Cryptography/src/Fhe/Fidelity.Cryptography.Fhe.Eval.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../Fidelity.Cryptography/src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+
+[build]
+sources = [
+  "src/Protocol.clef",
+  "src/BareWireEnvelope.clef",
+  "src/PosixIpc.clef",
+  "src/WorkerMain.clef",
+]
+output = "hellofhe-worker"
+output_kind = "executable"

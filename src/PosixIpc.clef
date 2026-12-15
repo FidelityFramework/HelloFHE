@@ -1,0 +1,326 @@
+///{ Zone B Linux x86_64 POSIX IPC, timing, entropy, and TTY host adapter for HelloFHE Increment 6 & TUI.
+     All externs are non-variadic libc calls via FidelityExtern (zero hand-written C shims).
+     Links cleanly into BOTH hellofhe-worker (IPC/clock/urandom) and hellofhe-tui (IPC/TTY/SIGWINCH).
+}///
+module HelloFHE.PosixIpc
+
+type IpcCFile = | IpcCFile
+
+let literal AF_UNIX = 1
+let literal SOCK_STREAM = 1
+let literal CLOCK_MONOTONIC = 1
+let literal EINTR = 4
+let literal SIGINT = 2
+let literal SIGTERM = 15
+let literal SIGWINCH = 28
+let literal SIG_BLOCK = 0
+let literal SFD_NONBLOCK = 2048
+let literal SFD_CLOEXEC = 524288
+let literal TCSANOW = 0
+let literal POLLIN = 1
+
+[<FidelityExtern("c", "read", Ret = Sint64)>]
+val ipc_read ([<Abi(Sint32)>] fd: int) ([<CountedBy("nbytes"); Abi(Uint8)>] buf: outref<int array>) ([<Abi(Uint64)>] nbytes: int) : int
+    require (nbytes >= 0)
+    require (nbytes <= buf.Length)
+
+[<FidelityExtern("c", "write", Ret = Sint64)>]
+val ipc_write ([<Abi(Sint32)>] fd: int) ([<CountedBy("nbytes"); Abi(Uint8)>] buf: inref<int array>) ([<Abi(Uint64)>] nbytes: int) : int
+    require (nbytes >= 0)
+    require (nbytes <= buf.Length)
+
+[<FidelityExtern("c", "close", Ret = Sint32)>]
+val ipc_close ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "getpid", Ret = Sint32)>]
+val ipc_getpid () : int
+
+[<FidelityExtern("c", "usleep", Ret = Sint32)>]
+val ipc_usleep ([<Abi(Uint32)>] usec: int) : int
+
+[<FidelityExtern("c", "unlink", Ret = Sint32)>]
+val ipc_unlink ([<NullTerminated>] path: string) : int
+
+[<FidelityExtern("c", "mkdir", Ret = Sint32)>]
+val ipc_mkdir ([<NullTerminated>] path: string) ([<Abi(Uint32)>] mode: int) : int
+
+[<FidelityExtern("c", "rmdir", Ret = Sint32)>]
+val ipc_rmdir ([<NullTerminated>] path: string) : int
+
+[<FidelityExtern("c", "clock_gettime", Ret = Sint32)>]
+val ipc_clock_gettime ([<Abi(Sint32)>] clkId: int) ([<Abi(Uint8)>] tsBuf: outref<int array>) : int
+    require (tsBuf.Length >= 16)
+
+[<FidelityExtern("c", "socket", Ret = Sint32)>]
+val ipc_socket ([<Abi(Sint32)>] domain: int) ([<Abi(Sint32)>] sockType: int) ([<Abi(Sint32)>] protocol: int) : int
+
+[<FidelityExtern("c", "bind", Ret = Sint32)>]
+val ipc_bind ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: inref<int array>) ([<Abi(Uint32)>] addrLen: int) : int
+    require (addrLen >= 2)
+    require (addrLen <= addr.Length)
+
+[<FidelityExtern("c", "listen", Ret = Sint32)>]
+val ipc_listen ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] backlog: int) : int
+
+[<FidelityExtern("c", "accept", Ret = Sint32)>]
+val ipc_accept ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: outref<int array>) ([<Abi(Uint8)>] addrLenBuf: byref<int array>) : int
+    require (addr.Length >= 112)
+    require (addrLenBuf.Length >= 4)
+
+[<FidelityExtern("c", "connect", Ret = Sint32)>]
+val ipc_connect ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] addr: inref<int array>) ([<Abi(Uint32)>] addrLen: int) : int
+    require (addrLen >= 2)
+    require (addrLen <= addr.Length)
+
+[<FidelityExtern("c", "fopen")>]
+val ipc_fopen ([<NullTerminated>] filename: string) ([<NullTerminated>] modes: string) : option<CHandle<IpcCFile>>
+
+[<FidelityExtern("c", "fileno", Ret = Sint32)>]
+val ipc_fileno (stream: CHandle<IpcCFile>) : int
+
+[<FidelityExtern("c", "fclose", Ret = Sint32)>]
+val ipc_fclose (stream: CHandle<IpcCFile>) : int
+
+[<FidelityExtern("c", "system", Ret = Sint32)>]
+val ipc_system ([<NullTerminated>] cmd: string) : int
+
+[<FidelityExtern("c", "isatty", Ret = Sint32)>]
+val ipc_isatty ([<Abi(Sint32)>] fd: int) : int
+
+[<FidelityExtern("c", "tcgetattr", Ret = Sint32)>]
+val ipc_tcgetattr ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] termiosBuf: outref<int array>) : int
+    require (termiosBuf.Length >= 60)
+
+[<FidelityExtern("c", "tcsetattr", Ret = Sint32)>]
+val ipc_tcsetattr ([<Abi(Sint32)>] fd: int) ([<Abi(Sint32)>] actions: int) ([<Abi(Uint8)>] termiosBuf: inref<int array>) : int
+    require (termiosBuf.Length >= 60)
+
+[<FidelityExtern("c", "cfmakeraw")>]
+val ipc_cfmakeraw ([<Abi(Uint8)>] termiosBuf: byref<int array>) : unit
+    require (termiosBuf.Length >= 60)
+
+[<FidelityExtern("c", "poll", Ret = Sint32)>]
+val ipc_poll ([<Abi(Uint8)>] fds: byref<int array>) ([<Abi(Uint64)>] nfds: int) ([<Abi(Sint32)>] timeoutMs: int) : int
+    require (fds.Length >= 16)
+
+[<FidelityExtern("c", "sigemptyset", Ret = Sint32)>]
+val ipc_sigemptyset ([<Abi(Uint8)>] setBuf: outref<int array>) : int
+    require (setBuf.Length >= 128)
+
+[<FidelityExtern("c", "sigaddset", Ret = Sint32)>]
+val ipc_sigaddset ([<Abi(Uint8)>] setBuf: byref<int array>) ([<Abi(Sint32)>] signo: int) : int
+    require (setBuf.Length >= 128)
+
+[<FidelityExtern("c", "sigprocmask", Ret = Sint32)>]
+val ipc_sigprocmask ([<Abi(Sint32)>] how: int) ([<Abi(Uint8)>] setBuf: inref<int array>) ([<Abi(Uint8)>] oldBuf: outref<int array>) : int
+    require (setBuf.Length >= 128)
+    require (oldBuf.Length >= 128)
+
+[<FidelityExtern("c", "signalfd", Ret = Sint32)>]
+val ipc_signalfd ([<Abi(Sint32)>] fd: int) ([<Abi(Uint8)>] maskBuf: inref<int array>) ([<Abi(Sint32)>] flags: int) : int
+    require (maskBuf.Length >= 128)
+
+// =========================================================================
+// Safe Checked Helpers
+// =========================================================================
+
+let readU64LeBytes (buf: int array) (off: int) : int =
+    let mutable v = 0
+    let mutable i = 7
+    while i >= 0 do
+        v <- (v <<< 8) ||| (buf.[off + i] &&& 255)
+        i <- i - 1
+    v
+
+let monotonicMicros () : int =
+    let ts : int array = Array.zeroCreate 16
+    if ipc_clock_gettime CLOCK_MONOTONIC ts = 0 then
+        let secs = readU64LeBytes ts 0
+        let nsecs = readU64LeBytes ts 8
+        secs * 1000000 + (nsecs / 1000)
+    else
+        0
+
+/// Read `n` OS entropy bytes from /dev/urandom; fails closed with None (zero fallback).
+let readOsEntropy (n: int) : option<int array> =
+    if n <= 0 || n > 4096 then None
+    else
+        match ipc_fopen "/dev/urandom" "rb" with
+        | None -> None
+        | Some fp ->
+            let fd = ipc_fileno fp
+            let out : int array = Array.zeroCreate n
+            let chunk : int array = Array.zeroCreate 256
+            let mutable off = 0
+            let mutable ok = fd >= 0
+            while off < n && ok do
+                let rem = n - off
+                let want = if rem > 256 then 256 else rem
+                let got = if want >= 0 && want <= chunk.Length then ipc_read fd chunk want else -1
+                if got > 0 then
+                    let mutable i = 0
+                    while i < got do
+                        out.[off + i] <- chunk.[i] &&& 255
+                        i <- i + 1
+                    off <- off + got
+                else
+                    ok <- false
+            let _ = ipc_fclose fp
+            if ok && off = n then Some out else None
+
+let writeFdExact (fd: int) (buf: int array) (len: int) : bool =
+    if len <= 0 then true
+    elif len > buf.Length then false
+    else
+        let tmp : int array = Array.zeroCreate 16384
+        let mutable off = 0
+        let mutable ok = true
+        while off < len && ok do
+            let rem = len - off
+            let chunk = if rem > 16384 then 16384 else rem
+            let mutable i = 0
+            while i < chunk do
+                tmp.[i] <- buf.[off + i] &&& 255
+                i <- i + 1
+            let n = if chunk >= 0 && chunk <= tmp.Length then ipc_write fd tmp chunk else -1
+            if n > 0 then off <- off + n
+            else ok <- false
+        ok
+
+let readFdExact (fd: int) (dst: int array) (len: int) : bool =
+    if len < 0 || len > dst.Length then false
+    elif len = 0 then true
+    else
+        let tmp : int array = Array.zeroCreate 16384
+        let mutable off = 0
+        let mutable ok = true
+        while off < len && ok do
+            let rem = len - off
+            let want = if rem > 16384 then 16384 else rem
+            let got = if want >= 0 && want <= tmp.Length then ipc_read fd tmp want else -1
+            if got > 0 then
+                let mutable i = 0
+                while i < got do
+                    dst.[off + i] <- tmp.[i] &&& 255
+                    i <- i + 1
+                off <- off + got
+            else
+                ok <- false
+        ok
+
+/// Write length-prefixed binary BAREWire frame: [u32 LE len][payload bytes].
+let writeFramedMessage (fd: int) (payload: int array) (len: int) : bool =
+    let hdr : int array = Array.zeroCreate 4
+    hdr.[0] <- len &&& 255
+    hdr.[1] <- (len >>> 8) &&& 255
+    hdr.[2] <- (len >>> 16) &&& 255
+    hdr.[3] <- (len >>> 24) &&& 255
+    if not (writeFdExact fd hdr 4) then false
+    else writeFdExact fd payload len
+
+/// Read length-prefixed binary BAREWire frame with hard upper bound `maxLen`.
+/// Returns Ok None on clean EOF, Ok (Some buf) on valid frame, Error msg on oversized/truncated frame.
+let readFramedMessage (fd: int) (maxLen: int) : Result<option<int array>, string> =
+    let hdr : int array = Array.zeroCreate 4
+    let tmp : int array = Array.zeroCreate 4
+    let first = ipc_read fd tmp 4
+    if first = 0 then
+        Ok None
+    elif first < 0 then
+        Error "read error on frame header"
+    else
+        let mutable off = first
+        let mutable i = 0
+        while i < first do
+            hdr.[i] <- tmp.[i] &&& 255
+            i <- i + 1
+        let mutable hdrOk = true
+        while off < 4 && hdrOk do
+            let need = 4 - off
+            let got = if need >= 0 && need <= tmp.Length then ipc_read fd tmp need else -1
+            if got > 0 then
+                let mutable k = 0
+                while k < got do
+                    hdr.[off + k] <- tmp.[k] &&& 255
+                    k <- k + 1
+                off <- off + got
+            else
+                hdrOk <- false
+        if not hdrOk then
+            Error "truncated frame header"
+        else
+            let frameLen =
+                (hdr.[0] &&& 255)
+                ||| ((hdr.[1] &&& 255) <<< 8)
+                ||| ((hdr.[2] &&& 255) <<< 16)
+                ||| ((hdr.[3] &&& 255) <<< 24)
+            if frameLen <= 0 || frameLen > maxLen then
+                Error $"frame length {frameLen} exceeds bound {maxLen}"
+            else
+                let buf : int array = Array.zeroCreate frameLen
+                if readFdExact fd buf frameLen then Ok (Some buf)
+                else Error "truncated frame body"
+
+let buildUnixSockaddr (path: string) : option<(int array * int)> =
+    let bs = String.toBytes path
+    if bs.Length = 0 || bs.Length >= 107 then None
+    else
+        let sa : int array = Array.zeroCreate 112
+        sa.[0] <- AF_UNIX &&& 255
+        sa.[1] <- (AF_UNIX >>> 8) &&& 255
+        let mutable i = 0
+        while i < bs.Length do
+            sa.[2 + i] <- bs.[i] &&& 255
+            i <- i + 1
+        sa.[2 + bs.Length] <- 0
+        Some (sa, 2 + bs.Length + 1)
+
+let listenUnixSocket (sockPath: string) : Result<int, string> =
+    let _ = ipc_unlink sockPath
+    match buildUnixSockaddr sockPath with
+    | None -> Error "invalid unix socket path"
+    | Some (sa, saLen) ->
+        let fd = ipc_socket AF_UNIX SOCK_STREAM 0
+        if fd < 0 then Error "socket(AF_UNIX) failed"
+        elif saLen < 2 || saLen > sa.Length then
+            let _ = ipc_close fd
+            Error "invalid sockaddr_un length"
+        elif ipc_bind fd sa saLen <> 0 then
+            let _ = ipc_close fd
+            Error $"bind('{sockPath}') failed"
+        elif ipc_listen fd 4 <> 0 then
+            let _ = ipc_close fd
+            let _ = ipc_unlink sockPath
+            Error $"listen('{sockPath}') failed"
+        else
+            Ok fd
+
+let acceptUnixClient (listenFd: int) : int =
+    let peer : int array = Array.zeroCreate 112
+    let peerLen : int array = Array.zeroCreate 4
+    peerLen.[0] <- 112
+    ipc_accept listenFd peer peerLen
+
+let connectUnixSocket (sockPath: string) (retries: int) : Result<int, string> =
+    match buildUnixSockaddr sockPath with
+    | None -> Error "invalid unix socket path"
+    | Some (sa, saLen) ->
+        let mutable attempt = 0
+        let mutable connectedFd = -1
+        while attempt < retries && connectedFd < 0 do
+            let fd = ipc_socket AF_UNIX SOCK_STREAM 0
+            if fd >= 0 && saLen >= 2 && saLen <= sa.Length then
+                if ipc_connect fd sa saLen = 0 then
+                    connectedFd <- fd
+                else
+                    let _ = ipc_close fd
+                    let _ = ipc_usleep 25000
+            attempt <- attempt + 1
+        if connectedFd >= 0 then Ok connectedFd
+        else Error $"connect('{sockPath}') failed after {retries} attempts"
+
+let writeFdString (fd: int) (s: string) : bool =
+    if s.Length = 0 then true
+    else
+        let bs = String.toBytes s
+        writeFdExact fd bs bs.Length

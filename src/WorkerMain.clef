@@ -1,0 +1,431 @@
+///{ Pure-NTU Clef Strictly Isolated BFV Evaluator Worker Process (HelloFHE #6, FHE-ADL-S03).
+     Links ONLY Fidelity.Cryptography.Fhe.Eval (ZERO BFV secret key types, ZERO Decrypt symbol!).
+     Communicates over length-prefixed BAREWire frames via:
+       - `--pipe`: stdin (fd 0) -> stdout (fd 1) (for direct two-process pipe IPC and validation)
+       - `--serve-unix <sockPath>`: AF_UNIX stream socket (for interactive hellofhe-tui & split-pane demos)
+     Enforces:
+       - PQ signature verification (ML-DSA-65 / FN-DSA-512) BEFORE evaluation.
+       - Monotonic session epochs, context/keySetId binding, circuitId pinning, and anti-replay invocation ledger.
+       - Public-only outcome error classes (zero secret-dependent feedback).
+       - Optional `--fndsa-basis <path>` to attach an admitted ePrint 2026/1531 FN-DSA-512 signing identity alongside ML-DSA-65.
+}///
+module HelloFHE.WorkerMain
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open HelloFHE.Protocol
+open HelloFHE.BareWireEnvelope
+open HelloFHE.PosixIpc
+
+type WorkerSession = {
+    mutable HasContext: bool
+    mutable Epoch: int
+    mutable KeySetId: int
+    mutable ProfileId: int
+    mutable DegreeN: int
+    mutable ClientPqAlg: int
+    mutable ClientPqPk: int array
+    mutable PublicCtxOpt: option<BfvRnsPublicContext>
+    Ledger: ReplayLedger
+}
+
+let createEmptySession () : WorkerSession =
+    {
+        HasContext = false
+        Epoch = 0
+        KeySetId = 0
+        ProfileId = 0
+        DegreeN = 0
+        ClientPqAlg = 0
+        ClientPqPk = Array.zeroCreate 0
+        PublicCtxOpt = None
+        Ledger = createReplayLedger ()
+    }
+
+let readTextFileBounded (path: string) (maxBytes: int) : option<int array> =
+    match ipc_fopen path "rb" with
+    | None -> None
+    | Some fp ->
+        let fd = ipc_fileno fp
+        let buf : int array = Array.zeroCreate maxBytes
+        let tmp : int array = Array.zeroCreate 4096
+        let mutable total = 0
+        let mutable ok = fd >= 0
+        let mutable eof = false
+        while ok && not eof do
+            let rem = maxBytes - total
+            if rem <= 0 then
+                ok <- false
+            else
+                let want = if rem > 4096 then 4096 else rem
+                let got = ipc_read fd tmp want
+                if got = 0 then eof <- true
+                elif got > 0 then
+                    let mutable i = 0
+                    while i < got do
+                        buf.[total + i] <- tmp.[i] &&& 255
+                        i <- i + 1
+                    total <- total + got
+                else ok <- false
+        let _ = ipc_fclose fp
+        if ok && total > 0 then Some (readByteSlice buf 0 total) else None
+
+let parseSignedIntLine (bs: int array) (off: int) (len: int) : option<(int array * int)> =
+    // Parses `len` comma/space-separated signed decimal integers starting at `off`, returning (values, nextOff).
+    let out : int array = Array.zeroCreate len
+    let mutable p = off
+    let mutable idx = 0
+    let mutable ok = true
+    while idx < len && ok do
+        while p < bs.Length && (bs.[p] = 32 || bs.[p] = 44 || bs.[p] = 10 || bs.[p] = 13 || bs.[p] = 9) do
+            p <- p + 1
+        if p >= bs.Length then ok <- false
+        else
+            let neg = bs.[p] = 45
+            if neg then p <- p + 1
+            let startP = p
+            let mutable acc = 0
+            while p < bs.Length && bs.[p] >= 48 && bs.[p] <= 57 do
+                acc <- acc * 10 + (bs.[p] - 48)
+                p <- p + 1
+            if p = startP then ok <- false
+            else
+                out.[idx] <- if neg then (0 - acc) else acc
+                idx <- idx + 1
+    if ok then Some (out, p) else None
+
+let tryLoadFnDsa512BasisFile (path: string) : option<FnDsaExpandedKey> =
+    match readTextFileBounded path 65536 with
+    | None -> None
+    | Some bs ->
+        match parseSignedIntLine bs 0 512 with
+        | None -> None
+        | Some (f, p1) ->
+            match parseSignedIntLine bs p1 512 with
+            | None -> None
+            | Some (g, p2) ->
+                match parseSignedIntLine bs p2 512 with
+                | None -> None
+                | Some (bigF, p3) ->
+                    match parseSignedIntLine bs p3 512 with
+                    | None -> None
+                    | Some (bigG, _) ->
+                        let res =
+                            FnDsaFixedPoint.expandAdmittedSecretKey
+                                FnDsa512Param
+                                (View.asReadOnly (View.ofArray f))
+                                (View.asReadOnly (View.ofArray g))
+                                (View.asReadOnly (View.ofArray bigF))
+                                (View.asReadOnly (View.ofArray bigG))
+                        Octets.zeroize (View.ofArray f)
+                        Octets.zeroize (View.ofArray g)
+                        Octets.zeroize (View.ofArray bigF)
+                        Octets.zeroize (View.ofArray bigG)
+                        match res with
+                        | Ok ek -> Some ek
+                        | Error _ -> None
+
+let writeBytesToFileAtomic (path: string) (data: int array) : bool =
+    match ipc_fopen path "wb" with
+    | None -> false
+    | Some fp ->
+        let fd = ipc_fileno fp
+        let ok = fd >= 0 && writeFdExact fd data data.Length
+        let _ = ipc_fclose fp
+        ok
+
+let sendSignedResponse
+    (outFd: int)
+    (workerId: PqIdentity)
+    (algId: int)
+    (epoch: int)
+    (keySetId: int)
+    (profileId: int)
+    (degreeN: int)
+    (invId: int)
+    (lanes: int)
+    (modeFlags: int)
+    (outcomeCode: int)
+    (evalMicros: int)
+    (reqDigest32: int array)
+    (ctOpt: option<BfvRnsCiphertext2>) : bool =
+    match readOsEntropy 48 with
+    | None -> false
+    | Some rnd48 ->
+        // Strict algorithm pinning: never silently downgrade FN-DSA-512 to ML-DSA-65!
+        let encoded =
+            encodeEvalResponseFrame
+                epoch
+                keySetId
+                CIRCUIT_QUADRATIC_X2_PLUS_X_V1
+                profileId
+                degreeN
+                invId
+                lanes
+                modeFlags
+                outcomeCode
+                evalMicros
+                reqDigest32
+                ctOpt
+                workerId
+                algId
+                rnd48
+        Octets.zeroize (View.ofArray rnd48)
+        match encoded with
+        | Error _ -> false
+        | Ok frame -> writeFramedMessage outFd frame frame.Length
+
+let handleOneFrame
+    (inBuf: int array)
+    (outFd: int)
+    (sess: WorkerSession)
+    (workerId: PqIdentity)
+    (pinnedClientKeys: PeerPubKeyBundle)
+    (verboseStderr: bool) : bool =
+    let zeroDig : int array = Array.zeroCreate 32
+    if inBuf.Length < 8 then
+        sendSignedResponse outFd workerId PQ_ALG_ML_DSA_65 sess.Epoch sess.KeySetId sess.ProfileId sess.DegreeN 0 0 0 OUTCOME_ERR_MALFORMED_FRAME 0 zeroDig None
+    else
+        let kind = readU32Le inBuf 0
+        if kind = FRAME_CONTEXT_INIT then
+            match decodeAndVerifyContextInitFrame inBuf inBuf.Length pinnedClientKeys with
+            | Error errCode ->
+                let algHint = if inBuf.Length >= 32 then readU32Le inBuf 28 else PQ_ALG_ML_DSA_65
+                let respAlg = if algHint = PQ_ALG_FN_DSA_512 && workerId.HasFnDsa then PQ_ALG_FN_DSA_512 else PQ_ALG_ML_DSA_65
+                let reqDig =
+                    let sl = pqExpectedSigLen algHint
+                    if sl > 0 && inBuf.Length >= 52 + 36 + sl then readByteSlice inBuf (inBuf.Length - sl - 36) 32 else zeroDig
+                let reqEpoch = if inBuf.Length >= 12 then readU32Le inBuf 8 else sess.Epoch
+                let reqKs = if inBuf.Length >= 16 then readU32Le inBuf 12 else sess.KeySetId
+                if verboseStderr then
+                    let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] ContextInit REJECTED: {outcomeName errCode}\n"
+                    ()
+                sendSignedResponse outFd workerId respAlg reqEpoch reqKs sess.ProfileId sess.DegreeN 0 0 0 errCode 0 reqDig None
+            | Ok initEnv ->
+                if sess.HasContext && initEnv.SessionEpoch <= sess.Epoch then
+                    if verboseStderr then
+                        let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] ContextInit REJECTED: stale epoch {initEnv.SessionEpoch} <= {sess.Epoch}\n"
+                        ()
+                    sendSignedResponse outFd workerId initEnv.ClientPqAlg initEnv.SessionEpoch initEnv.KeySetId initEnv.ProfileId initEnv.DegreeN 0 0 0 OUTCOME_ERR_STALE_EPOCH 0 initEnv.Digest32 None
+                else
+                    match rnsProfileFromDegree initEnv.DegreeN with
+                    | Error errCode ->
+                        sendSignedResponse outFd workerId initEnv.ClientPqAlg initEnv.SessionEpoch initEnv.KeySetId initEnv.ProfileId initEnv.DegreeN 0 0 0 errCode 0 initEnv.Digest32 None
+                    | Ok prof ->
+                        match BfvNttRnsEval.createRnsPublicContext
+                                prof
+                                initEnv.KeySetId
+                                (View.asReadOnly (View.ofArray initEnv.Pk0Flat))
+                                (View.asReadOnly (View.ofArray initEnv.Pk1Flat))
+                                (View.asReadOnly (View.ofArray initEnv.Rlk0NttFlat))
+                                (View.asReadOnly (View.ofArray initEnv.Rlk1NttFlat)) with
+                        | Error _ ->
+                            sendSignedResponse outFd workerId initEnv.ClientPqAlg initEnv.SessionEpoch initEnv.KeySetId initEnv.ProfileId initEnv.DegreeN 0 0 0 OUTCOME_ERR_MALFORMED_FRAME 0 initEnv.Digest32 None
+                        | Ok pubCtx ->
+                            sess.HasContext <- true
+                            sess.Epoch <- initEnv.SessionEpoch
+                            sess.KeySetId <- initEnv.KeySetId
+                            sess.ProfileId <- initEnv.ProfileId
+                            sess.DegreeN <- initEnv.DegreeN
+                            sess.ClientPqAlg <- initEnv.ClientPqAlg
+                            sess.ClientPqPk <- initEnv.ClientPqPk
+                            sess.PublicCtxOpt <- Some pubCtx
+                            if verboseStderr then
+                                let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] ContextInit OK: epoch={initEnv.SessionEpoch} keySet={initEnv.KeySetId} N={initEnv.DegreeN} sig={pqAlgName initEnv.ClientPqAlg}\n"
+                                ()
+                            // Carry worker PID in evalMicros field of ContextInit ACK so TUI displays real isolated PID!
+                            sendSignedResponse outFd workerId initEnv.ClientPqAlg initEnv.SessionEpoch initEnv.KeySetId initEnv.ProfileId initEnv.DegreeN 0 0 0 OUTCOME_OK (ipc_getpid ()) initEnv.Digest32 None
+        elif kind = FRAME_EVAL_REQUEST then
+            if not sess.HasContext then
+                sendSignedResponse outFd workerId PQ_ALG_ML_DSA_65 0 0 0 0 0 0 0 OUTCOME_ERR_NO_CONTEXT 0 zeroDig None
+            else
+                match sess.PublicCtxOpt with
+                | None ->
+                    sendSignedResponse outFd workerId sess.ClientPqAlg sess.Epoch sess.KeySetId sess.ProfileId sess.DegreeN 0 0 0 OUTCOME_ERR_NO_CONTEXT 0 zeroDig None
+                | Some pubCtx ->
+                    match decodeAndVerifyEvalRequestFrame
+                            inBuf
+                            inBuf.Length
+                            sess.Epoch
+                            sess.KeySetId
+                            sess.DegreeN
+                            sess.ClientPqAlg
+                            sess.ClientPqPk with
+                    | Error errCode ->
+                        let invId = if inBuf.Length >= 32 then readU32Le inBuf 28 else 0
+                        // Extract wire digest when structurally present so error reply binds to the client's invocation!
+                        let reqDig =
+                            let sigLen = pqExpectedSigLen sess.ClientPqAlg
+                            if sigLen > 0 && inBuf.Length >= 48 + 36 + sigLen then
+                                readByteSlice inBuf (inBuf.Length - sigLen - 36) 32
+                            else zeroDig
+                        if verboseStderr then
+                            let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] EvalRequest inv={invId} REJECTED: {outcomeName errCode}\n"
+                            ()
+                        sendSignedResponse outFd workerId sess.ClientPqAlg sess.Epoch sess.KeySetId sess.ProfileId sess.DegreeN invId 0 0 errCode 0 reqDig None
+                    | Ok reqEnv ->
+                        if not (checkAndRecordInvocation sess.Ledger reqEnv.SessionEpoch reqEnv.InvocationId) then
+                            if verboseStderr then
+                                let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] EvalRequest inv={reqEnv.InvocationId} REJECTED: ERR_REPLAY\n"
+                                ()
+                            sendSignedResponse outFd workerId reqEnv.PqAlgId reqEnv.SessionEpoch reqEnv.KeySetId reqEnv.ProfileId reqEnv.DegreeN reqEnv.InvocationId reqEnv.ActiveLaneCount reqEnv.ModeFlags OUTCOME_ERR_REPLAY 0 reqEnv.RequestDigest32 None
+                        else
+                            let prof = BfvNttRnsEval.rnsContextProfile pubCtx
+                            match BfvNttRnsEval.createRnsCiphertext2
+                                    prof
+                                    reqEnv.KeySetId
+                                    (View.asReadOnly (View.ofArray reqEnv.C0Flat))
+                                    (View.asReadOnly (View.ofArray reqEnv.C1Flat)) with
+                            | Error _ ->
+                                sendSignedResponse outFd workerId reqEnv.PqAlgId reqEnv.SessionEpoch reqEnv.KeySetId reqEnv.ProfileId reqEnv.DegreeN reqEnv.InvocationId reqEnv.ActiveLaneCount reqEnv.ModeFlags OUTCOME_ERR_MALFORMED_FRAME 0 reqEnv.RequestDigest32 None
+                            | Ok ctIn ->
+                                let t0 = monotonicMicros ()
+                                let evalRes = BfvNttRnsEval.rnsEvalQuadraticRelinearized pubCtx ctIn
+                                let t1 = monotonicMicros ()
+                                let elapsedUs = if t1 > t0 then t1 - t0 else 1
+                                match evalRes with
+                                | Error _ ->
+                                    sendSignedResponse outFd workerId reqEnv.PqAlgId reqEnv.SessionEpoch reqEnv.KeySetId reqEnv.ProfileId reqEnv.DegreeN reqEnv.InvocationId reqEnv.ActiveLaneCount reqEnv.ModeFlags OUTCOME_ERR_EVAL_FAILED elapsedUs reqEnv.RequestDigest32 None
+                                | Ok ctOut ->
+                                    if verboseStderr then
+                                        let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] EvalRequest inv={reqEnv.InvocationId} OK (N={reqEnv.DegreeN}, lanes={reqEnv.ActiveLaneCount}, {elapsedUs} us, 0 decrypt symbols)\n"
+                                        ()
+                                    sendSignedResponse outFd workerId reqEnv.PqAlgId reqEnv.SessionEpoch reqEnv.KeySetId reqEnv.ProfileId reqEnv.DegreeN reqEnv.InvocationId reqEnv.ActiveLaneCount reqEnv.ModeFlags OUTCOME_OK elapsedUs reqEnv.RequestDigest32 (Some ctOut)
+        else
+            sendSignedResponse outFd workerId PQ_ALG_ML_DSA_65 sess.Epoch sess.KeySetId sess.ProfileId sess.DegreeN 0 0 0 OUTCOME_ERR_MALFORMED_FRAME 0 zeroDig None
+
+let serveStream (inFd: int) (outFd: int) (workerId: PqIdentity) (pinnedClientKeys: PeerPubKeyBundle) (verboseStderr: bool) : int =
+    let sess = createEmptySession ()
+    let mutable running = true
+    let mutable exitCode = 0
+    while running do
+        match readFramedMessage inFd MAX_CONTEXT_INIT_BYTES with
+        | Ok None ->
+            running <- false
+        | Error _ ->
+            // Oversized/truncated wire frame: emit public error frame if possible and terminate stream cleanly.
+            let zeroDig : int array = Array.zeroCreate 32
+            let _ = sendSignedResponse outFd workerId PQ_ALG_ML_DSA_65 sess.Epoch sess.KeySetId sess.ProfileId sess.DegreeN 0 0 0 OUTCOME_ERR_PAYLOAD_BUDGET 0 zeroDig None
+            running <- false
+        | Ok (Some frame) ->
+            if not (handleOneFrame frame outFd sess workerId pinnedClientKeys verboseStderr) then
+                exitCode <- 1
+                running <- false
+    exitCode
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    // Parse --client-pub <path> (required for out-of-band zero-TOFU client pinning; B3),
+    // optional --pubkey-out <path>, --fndsa-basis <path>, and mode (--pipe | --serve-unix <sockPath> [--quiet])
+    let mutable modePipe = false
+    let mutable unixPath = ""
+    let mutable pubkeyOutPath = ""
+    let mutable clientPubPath = ""
+    let mutable fnDsaBasisPath = ""
+    let mutable quiet = false
+    let mutable i = 0
+    while i < argv.Length do
+        if argv.[i] = "--pipe" then
+            modePipe <- true
+            i <- i + 1
+        elif argv.[i] = "--serve-unix" && i + 1 < argv.Length then
+            unixPath <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--pubkey-out" && i + 1 < argv.Length then
+            pubkeyOutPath <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--client-pub" && i + 1 < argv.Length then
+            clientPubPath <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--fndsa-basis" && i + 1 < argv.Length then
+            fnDsaBasisPath <- argv.[i + 1]
+            i <- i + 2
+        elif argv.[i] = "--quiet" then
+            quiet <- true
+            i <- i + 1
+        else
+            i <- i + 1
+
+    if not modePipe && unixPath.Length = 0 then
+        let _ = writeFdString 2 "Usage: hellofhe-worker (--pipe | --serve-unix <sockPath>) --client-pub <path> [--pubkey-out <path>] [--fndsa-basis <path>] [--quiet]\n"
+        2
+    elif clientPubPath.Length = 0 then
+        let _ = writeFdString 2 "hellofhe-worker: --client-pub <path> is required in ALL modes (zero TOFU; FHE-ADL-03)\n"
+        2
+    else
+        match readOsEntropy 32 with
+        | None ->
+            let _ = writeFdString 2 "hellofhe-worker: failed to read /dev/urandom entropy\n"
+            3
+        | Some seed32 ->
+            let idRes = createMlDsa65Identity seed32
+            Octets.zeroize (View.ofArray seed32)
+            match idRes with
+            | Error msg ->
+                let _ = writeFdString 2 $"hellofhe-worker: {msg}\n"
+                3
+            | Ok baseId ->
+                let workerIdRes : Result<PqIdentity, string> =
+                    if fnDsaBasisPath.Length > 0 then
+                        match tryLoadFnDsa512BasisFile fnDsaBasisPath with
+                        | Some ek ->
+                            match attachFnDsa512Identity baseId ek with
+                            | Ok id2 -> Ok id2
+                            | Error msg ->
+                                FnDsaFixedPoint.zeroizeExpandedKey ek
+                                zeroizePqIdentity baseId
+                                Error msg
+                        | None ->
+                            zeroizePqIdentity baseId
+                            Error $"failed to load/admit FN-DSA-512 basis '{fnDsaBasisPath}'"
+                    else Ok baseId
+                match workerIdRes with
+                | Error msg ->
+                    let _ = writeFdString 2 $"hellofhe-worker: {msg}\n"
+                    6
+                | Ok workerId ->
+                    let clientPubRes : Result<PeerPubKeyBundle, string> =
+                        match readTextFileBounded clientPubPath 8192 with
+                        | None -> Error $"cannot read pinned client pubkey '{clientPubPath}'"
+                        | Some cbs -> decodePeerPubKeyBundle cbs cbs.Length
+                    match clientPubRes with
+                    | Error msg ->
+                        zeroizePqIdentity workerId
+                        let _ = writeFdString 2 $"hellofhe-worker: {msg}\n"
+                        8
+                    | Ok pinnedClientKeys ->
+                        let pubOk =
+                            if pubkeyOutPath.Length > 0 then
+                                let bundleBytes = encodePeerPubKeyBundle workerId
+                                writeBytesToFileAtomic pubkeyOutPath bundleBytes
+                            else true
+                        if not pubOk then
+                            zeroizePqIdentity workerId
+                            let _ = writeFdString 2 $"hellofhe-worker: failed writing pubkey bundle '{pubkeyOutPath}'\n"
+                            7
+                        else
+                            let rc =
+                                if modePipe then
+                                    serveStream 0 1 workerId pinnedClientKeys false
+                                else
+                                    match listenUnixSocket unixPath with
+                                    | Error msg ->
+                                        let _ = writeFdString 2 $"hellofhe-worker: {msg}\n"
+                                        4
+                                    | Ok listenFd ->
+                                        if not quiet then
+                                            let _ = writeFdString 2 $"[hellofhe-worker pid={ipc_getpid ()}] listening on {unixPath} (mutual pinned PQ keys, 0 decrypt symbols)\n"
+                                            ()
+                                        let connFd = acceptUnixClient listenFd
+                                        let _ = ipc_close listenFd
+                                        let _ = ipc_unlink unixPath
+                                        if connFd < 0 then 5
+                                        else
+                                            let r = serveStream connFd connFd workerId pinnedClientKeys (not quiet)
+                                            let _ = ipc_close connFd
+                                            r
+                            zeroizePqIdentity workerId
+                            rc

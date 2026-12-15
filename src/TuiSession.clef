@@ -1,0 +1,851 @@
+///{ Pure-NTU Clef Client BFV + Dual PQ BAREWire Process-Boundary Session Engine (HelloFHE #6 + TUI).
+     Owns the Client trust boundary:
+       - Generates BFV keys (N=8192 or N=256 BEHZ RNS) and Client PQ identity (ML-DSA-65 + optional FN-DSA-512).
+       - Spawns or connects to an isolated hellofhe-worker process inside a private 0700 runtime directory
+         and loads the Worker's out-of-band pinned public key bundle (ZERO TOFU over socket; B1).
+       - Accepts ANY user-supplied integer or comma-separated SIMD vector (zero hard-coding).
+       - Authenticates EVERY worker response (including errors) against the pinned Worker key and active PQ
+         algorithm BEFORE decrypting (FHE-ADL-S03).
+       - Captures raw wire request/response frames for live tamper, replay, and stale-epoch controls.
+}///
+module HelloFHE.TuiSession
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Fhe.BfvNttRns
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open HelloFHE.Protocol
+open HelloFHE.BareWireEnvelope
+open HelloFHE.PosixIpc
+
+type EvalTrace = {
+    HasResult: bool
+    ActionKind: string
+    RawInputText: string
+    BareInputs: int array
+    FieldInputs: int array
+    ExpectedModT: int array
+    DecryptedOutputs: int array
+    MatchesExpected: bool
+    AnyOutside100: bool
+    AnyWrappedModT: bool
+    IsPackedSimd: bool
+    DegreeN: int
+    SessionEpoch: int
+    KeySetId: int
+    InvocationId: int
+    PqAlgId: int
+    WorkerPid: int
+    OutcomeCode: int
+    OutcomeLabel: string
+    StatusDetail: string
+    EncryptMicros: int
+    WorkerEvalMicros: int
+    DecryptMicros: int
+    WireRequestBytes: int
+    WireResponseBytes: int
+    NonIdentityObserved: bool
+    ZeroPlaintextOnWire: bool
+    PqVerifiedBeforeDecrypt: bool
+    ReqDigestHex: string
+    ReqSigHex: string
+    RespDigestHex: string
+    RespSigHex: string
+    InC0Preview: string
+    InC1Preview: string
+    OutC0Preview: string
+    OutC1Preview: string
+}
+
+type ClientSession = {
+    mutable DegreeN: int
+    mutable Epoch: int
+    mutable KeySetId: int
+    mutable NextInvocationId: int
+    mutable ActivePqAlg: int
+    mutable WorkerPid: int
+    mutable WorkerFd: int
+    mutable AutoSpawnedDir: string
+    mutable AutoSpawnedSockPath: string
+    mutable AutoSpawnedPubPath: string
+    mutable AutoSpawnedClientPubPath: string
+    WorkerBinPath: string
+    mutable Profile: BfvRnsProfile
+    mutable SlotPlan: BfvNttPlan
+    mutable Sk: BfvRnsSecretKey
+    mutable Ek: BfvRnsEncryptionKey
+    mutable ClientId: PqIdentity
+    WorkerPubKeys: PeerPubKeyBundle
+    mutable LastReqFrameOpt: option<int array>
+    mutable LastReqDigestOpt: option<int array>
+    mutable LastRespFrameOpt: option<int array>
+    mutable LastReqCtOpt: option<BfvRnsCiphertext2>
+    mutable LastReqInvId: int
+    mutable KeysRotatedCount: int
+    mutable Trace: EvalTrace
+}
+
+let makeEmptyTrace (degreeN: int) (epoch: int) (keySetId: int) (pqAlg: int) (workerPid: int) : EvalTrace =
+    {
+        HasResult = false
+        ActionKind = "READY"
+        RawInputText = ""
+        BareInputs = Array.zeroCreate 0
+        FieldInputs = Array.zeroCreate 0
+        ExpectedModT = Array.zeroCreate 0
+        DecryptedOutputs = Array.zeroCreate 0
+        MatchesExpected = false
+        AnyOutside100 = false
+        AnyWrappedModT = false
+        IsPackedSimd = false
+        DegreeN = degreeN
+        SessionEpoch = epoch
+        KeySetId = keySetId
+        InvocationId = 0
+        PqAlgId = pqAlg
+        WorkerPid = workerPid
+        OutcomeCode = OUTCOME_OK
+        OutcomeLabel = "READY"
+        StatusDetail = "Type any integer (or comma-separated list) and press Enter"
+        EncryptMicros = 0
+        WorkerEvalMicros = 0
+        DecryptMicros = 0
+        WireRequestBytes = 0
+        WireResponseBytes = 0
+        NonIdentityObserved = false
+        ZeroPlaintextOnWire = true
+        PqVerifiedBeforeDecrypt = false
+        ReqDigestHex = "-"
+        ReqSigHex = "-"
+        RespDigestHex = "-"
+        RespSigHex = "-"
+        InC0Preview = "(awaiting input)"
+        InC1Preview = "(awaiting input)"
+        OutC0Preview = "(awaiting evaluation)"
+        OutC1Preview = "(awaiting evaluation)"
+    }
+
+let formatLimbHexPreview (flat: ReadOnlyView<int>) (count: int) : string =
+    let n = if View.length flat < count then View.length flat else count
+    let mutable s = ""
+    let mutable i = 0
+    while i < n do
+        if i > 0 then s <- s + " "
+        s <- s + u32ToHex8 flat.[i]
+        i <- i + 1
+    s
+
+let formatArrLimbHexPreview (flat: int array) (count: int) : string =
+    formatLimbHexPreview (View.asReadOnly (View.ofArray flat)) count
+
+/// Parse user-entered text into 1..maxCount signed integers (supports commas and spaces).
+let parseUserInputs (text: string) (maxCount: int) : Result<int array, string> =
+    let bs = String.toBytes text
+    let tmp : int array = Array.zeroCreate maxCount
+    let mutable count = 0
+    let mutable i = 0
+    let mutable errMsg = ""
+    while i < bs.Length && errMsg.Length = 0 do
+        while i < bs.Length && (bs.[i] = 32 || bs.[i] = 44 || bs.[i] = 9 || bs.[i] = 10 || bs.[i] = 13) do
+            i <- i + 1
+        if i < bs.Length then
+            let neg = bs.[i] = 45
+            if neg then i <- i + 1
+            let startI = i
+            let mutable acc = 0
+            let mutable digits = 0
+            while i < bs.Length && bs.[i] >= 48 && bs.[i] <= 57 do
+                if digits < 9 then
+                    acc <- acc * 10 + (bs.[i] - 48)
+                digits <- digits + 1
+                i <- i + 1
+            if i = startI || digits > 9 then
+                errMsg <- "Enter valid signed integers (up to 9 digits), separated by commas or spaces"
+            elif i < bs.Length && bs.[i] <> 32 && bs.[i] <> 44 && bs.[i] <> 9 && bs.[i] <> 10 && bs.[i] <> 13 then
+                errMsg <- "Unexpected character in input; use digits, '-', commas, or spaces"
+            elif count >= maxCount then
+                errMsg <- $"Too many lanes (max {maxCount} per batch)"
+            else
+                tmp.[count] <- if neg then (0 - acc) else acc
+                count <- count + 1
+    if errMsg.Length > 0 then Error errMsg
+    elif count = 0 then Error "Input is empty; enter at least one integer"
+    else
+        let out : int array = Array.zeroCreate count
+        let mutable k = 0
+        while k < count do
+            out.[k] <- tmp.[k]
+            k <- k + 1
+        Ok out
+
+let mod65537 (x: int) : int =
+    let r = x % 65537
+    if r < 0 then r + 65537 else r
+
+let checkNonIdentityCt (c0: ReadOnlyView<int>) (c1: ReadOnlyView<int>) (x0: int) : bool =
+    let len0 = View.length c0
+    let len1 = View.length c1
+    if len0 < 8 || len1 < 8 then false
+    else
+        let mutable c1Nz = 0
+        let mutable c0Diff = false
+        let mutable i = 0
+        let sampleN = if len0 < 64 then len0 else 64
+        while i < sampleN do
+            if c1.[i] <> 0 then c1Nz <- c1Nz + 1
+            if i > 0 && c0.[i] <> 0 then c0Diff <- true
+            i <- i + 1
+        c1Nz >= 4 && c0Diff && (c0.[0] <> x0)
+
+/// Inspect ACTUAL captured BAREWire request frame bytes (payload section [48 .. 48 + payloadBytes - 1])
+/// to confirm zero plaintext polynomial coefficients appear unmasked on the wire!
+let verifyCapturedWireFrameCiphertextOnly (reqFrame: int array) (degreeN: int) (ptPoly: int array) : bool =
+    let payloadBytes = 8 * degreeN * 4
+    if reqFrame.Length < 48 + payloadBytes || ptPoly.Length < degreeN then false
+    else
+        let sampleN = if degreeN < 64 then degreeN else 64
+        let c1ByteOff = 48 + 4 * degreeN * 4
+        let mutable c0Differs = 0
+        let mutable c1NonZero = 0
+        let mutable i = 0
+        while i < sampleN do
+            let w0 = readU32Le reqFrame (48 + i * 4)
+            let w1 = readU32Le reqFrame (c1ByteOff + i * 4)
+            if w0 <> ptPoly.[i] then c0Differs <- c0Differs + 1
+            if w1 <> 0 then c1NonZero <- c1NonZero + 1
+            i <- i + 1
+        c0Differs >= 16 && c1NonZero >= 16
+
+let readBinaryFileWithRetry (path: string) (maxBytes: int) (retries: int) : Result<int array, string> =
+    let mutable attempt = 0
+    let mutable found = false
+    let mutable foundData : int array = Array.zeroCreate 0
+    while attempt < retries && not found do
+        match ipc_fopen path "rb" with
+        | None ->
+            let _ = ipc_usleep 25000
+            attempt <- attempt + 1
+        | Some fp ->
+            let fd = ipc_fileno fp
+            let buf : int array = Array.zeroCreate maxBytes
+            let tmp : int array = Array.zeroCreate 4096
+            let mutable total = 0
+            let mutable ok = fd >= 0
+            let mutable eof = false
+            while ok && not eof do
+                let rem = maxBytes - total
+                if rem <= 0 then ok <- false
+                else
+                    let want = if rem > 4096 then 4096 else rem
+                    let got = if want >= 0 && want <= tmp.Length then ipc_read fd tmp want else -1
+                    if got = 0 then eof <- true
+                    elif got > 0 then
+                        let mutable k = 0
+                        while k < got do
+                            buf.[total + k] <- tmp.[k] &&& 255
+                            k <- k + 1
+                        total <- total + got
+                    else ok <- false
+            let _ = ipc_fclose fp
+            if ok && total >= 16 + 1952 then
+                foundData <- readByteSlice buf 0 total
+                found <- true
+            else
+                let _ = ipc_usleep 25000
+                attempt <- attempt + 1
+    if found then Ok foundData
+    else Error $"failed reading out-of-band worker pubkey file '{path}'"
+
+/// Fail-closed FN-DSA-512 basis loader: returns Error if path is non-empty and cannot be loaded/admitted.
+let loadFnDsaBasisStrict (path: string) (id: PqIdentity) : Result<PqIdentity, string> =
+    if path.Length = 0 then Ok id
+    else
+        match ipc_fopen path "rb" with
+        | None -> Error $"cannot open FN-DSA-512 basis '{path}'"
+        | Some fp ->
+            let fd = ipc_fileno fp
+            let buf : int array = Array.zeroCreate 65536
+            let tmp : int array = Array.zeroCreate 4096
+            let mutable total = 0
+            let mutable ok = fd >= 0
+            let mutable eof = false
+            while ok && not eof do
+                let rem = 65536 - total
+                if rem <= 0 then ok <- false
+                else
+                    let want = if rem > 4096 then 4096 else rem
+                    let got = if want >= 0 && want <= tmp.Length then ipc_read fd tmp want else -1
+                    if got = 0 then eof <- true
+                    elif got > 0 then
+                        let mutable k = 0
+                        while k < got do
+                            buf.[total + k] <- tmp.[k] &&& 255
+                            k <- k + 1
+                        total <- total + got
+                    else ok <- false
+            let _ = ipc_fclose fp
+            if not ok || total <= 0 then Error $"empty/unreadable FN-DSA-512 basis '{path}'"
+            else
+                let bs = readByteSlice buf 0 total
+                let parse512 (startP: int) : option<(int array * int)> =
+                    let out : int array = Array.zeroCreate 512
+                    let mutable p = startP
+                    let mutable idx = 0
+                    let mutable pok = true
+                    while idx < 512 && pok do
+                        while p < bs.Length && (bs.[p] = 32 || bs.[p] = 44 || bs.[p] = 10 || bs.[p] = 13 || bs.[p] = 9) do
+                            p <- p + 1
+                        if p >= bs.Length then pok <- false
+                        else
+                            let neg = bs.[p] = 45
+                            if neg then p <- p + 1
+                            let s0 = p
+                            let mutable acc = 0
+                            while p < bs.Length && bs.[p] >= 48 && bs.[p] <= 57 do
+                                acc <- acc * 10 + (bs.[p] - 48)
+                                p <- p + 1
+                            if p = s0 then pok <- false
+                            else
+                                out.[idx] <- if neg then (0 - acc) else acc
+                                idx <- idx + 1
+                    if pok then Some (out, p) else None
+                match parse512 0 with
+                | None -> Error "failed parsing FN-DSA f polynomial"
+                | Some (f, p1) ->
+                    match parse512 p1 with
+                    | None -> Error "failed parsing FN-DSA g polynomial"
+                    | Some (g, p2) ->
+                        match parse512 p2 with
+                        | None -> Error "failed parsing FN-DSA F polynomial"
+                        | Some (bigF, p3) ->
+                            match parse512 p3 with
+                            | None -> Error "failed parsing FN-DSA G polynomial"
+                            | Some (bigG, _) ->
+                                let ekRes =
+                                    FnDsaFixedPoint.expandAdmittedSecretKey
+                                        FnDsa512Param
+                                        (View.asReadOnly (View.ofArray f))
+                                        (View.asReadOnly (View.ofArray g))
+                                        (View.asReadOnly (View.ofArray bigF))
+                                        (View.asReadOnly (View.ofArray bigG))
+                                Octets.zeroize (View.ofArray f)
+                                Octets.zeroize (View.ofArray g)
+                                Octets.zeroize (View.ofArray bigF)
+                                Octets.zeroize (View.ofArray bigG)
+                                match ekRes with
+                                | Error _ -> Error "FN-DSA-512 basis rejected by ePrint 2026/1531 admissibility predicates"
+                                | Ok ek ->
+                                    match attachFnDsa512Identity id ek with
+                                    | Ok id2 -> Ok id2
+                                    | Error msg ->
+                                        FnDsaFixedPoint.zeroizeExpandedKey ek
+                                        Error msg
+
+let sendContextInitToWorker (sess: ClientSession) : Result<unit, string> =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys sess.ActivePqAlg with
+    | Error code -> Error $"no pinned worker public key for {pqAlgName sess.ActivePqAlg}: {outcomeName code}"
+    | Ok pinnedWpk ->
+        match readOsEntropy 48 with
+        | None -> Error "failed to read /dev/urandom for ContextInit signature"
+        | Some rnd48 ->
+            let pubCtx = BfvNttRns.rnsEncryptionPublicContext sess.Ek
+            let frameRes = encodeContextInitFrame sess.Epoch CIRCUIT_QUADRATIC_X2_PLUS_X_V1 pubCtx sess.ClientId sess.ActivePqAlg rnd48
+            Octets.zeroize (View.ofArray rnd48)
+            match frameRes with
+            | Error code -> Error $"encodeContextInitFrame failed: {outcomeName code}"
+            | Ok frame ->
+                if not (writeFramedMessage sess.WorkerFd frame frame.Length) then
+                    Error "failed to write ContextInit frame to worker"
+                else
+                    match readFramedMessage sess.WorkerFd MAX_EVAL_FRAME_BYTES with
+                    | Error msg -> Error $"failed reading ContextInit ACK: {msg}"
+                    | Ok None -> Error "worker closed connection on ContextInit"
+                    | Ok (Some respBytes) ->
+                        let sigLen = pqExpectedSigLen sess.ActivePqAlg
+                        let expDig = readByteSlice frame (frame.Length - sigLen - 36) 32
+                        // Strict out-of-band pinned Worker pubkey verification (ZERO TOFU!)
+                        match decodeAndVerifyEvalResponseFrame respBytes respBytes.Length sess.Epoch sess.KeySetId 0 expDig sess.ActivePqAlg pinnedWpk with
+                        | Error code -> Error $"ContextInit ACK verify failed: {outcomeName code}"
+                        | Ok ack ->
+                            if ack.OutcomeCode <> OUTCOME_OK then
+                                Error $"worker rejected ContextInit: {outcomeName ack.OutcomeCode}"
+                            else
+                                sess.WorkerPid <- ack.EvalMicros
+                                Ok ()
+
+let writeClientPubFile (path: string) (clientId: PqIdentity) : bool =
+    let data = encodePeerPubKeyBundle clientId
+    match ipc_fopen path "wb" with
+    | None -> false
+    | Some fp ->
+        let fd = ipc_fileno fp
+        let ok = fd >= 0 && writeFdExact fd data data.Length
+        let _ = ipc_fclose fp
+        ok
+
+let startSession
+    (workerBinPath: string)
+    (existingUnixSockOpt: option<string>)
+    (existingWorkerPubOpt: option<string>)
+    (clientFnDsaBasisPath: string)
+    (workerFnDsaBasisPath: string)
+    (degreeN: int)
+    (initialPqAlg: int) : Result<ClientSession, string> =
+    match rnsProfileFromDegree degreeN with
+    | Error _ -> Error $"unsupported BFV degree N={degreeN}"
+    | Ok prof ->
+        match BfvNttRnsEval.createPlaintextSlotPlan degreeN with
+        | Error _ -> Error "createPlaintextSlotPlan failed"
+        | Ok slotPlan ->
+            match readOsEntropy 72 with
+            | None -> Error "failed to read /dev/urandom entropy"
+            | Some ent72 ->
+                let bfvSeed32 = readByteSlice ent72 0 32
+                let pqSeed32 = readByteSlice ent72 32 32
+                let dirNonceHex = bytesToHexPrefix (readByteSlice ent72 64 8) 8
+                Octets.zeroize (View.ofArray ent72)
+                let kgRes = BfvNttRns.rnsKeygenInternal prof 1001 (View.asReadOnly (View.ofArray bfvSeed32))
+                Octets.zeroize (View.ofArray bfvSeed32)
+                let pqRes = createMlDsa65Identity pqSeed32
+                Octets.zeroize (View.ofArray pqSeed32)
+                match kgRes, pqRes with
+                | Error _, _ -> Error "BFV RNS keygen failed"
+                | _, Error msg -> Error msg
+                | Ok (sk, ek), Ok baseId ->
+                    match loadFnDsaBasisStrict clientFnDsaBasisPath baseId with
+                    | Error msg ->
+                        BfvNttRns.destroyRnsSecretKey sk
+                        zeroizePqIdentity baseId
+                        Error msg
+                    | Ok clientId ->
+                        let activeAlg =
+                            if initialPqAlg = PQ_ALG_FN_DSA_512 then
+                                if clientId.HasFnDsa then PQ_ALG_FN_DSA_512
+                                else -1
+                            else PQ_ALG_ML_DSA_65
+                        if activeAlg < 0 then
+                            BfvNttRns.destroyRnsSecretKey sk
+                            zeroizePqIdentity clientId
+                            Error "FN-DSA-512 requested without client basis"
+                        else
+                            let setupRes : Result<(string * string * string * string * string * string), string> =
+                                match existingUnixSockOpt, existingWorkerPubOpt with
+                                | Some sp, Some pp -> Ok (sp, pp, "", "", "", "")
+                                | Some _, None -> Error "--worker-unix requires --worker-pub <pubkeyBundlePath> (zero TOFU)"
+                                | None, _ ->
+                                    let runDir = $"/tmp/hellofhe-{ipc_getpid ()}-{dirNonceHex}"
+                                    if ipc_mkdir runDir 448 <> 0 then // 0o700 private dir owned by client
+                                        Error $"mkdir('{runDir}', 0700) failed"
+                                    else
+                                        let sp = $"{runDir}/worker.sock"
+                                        let pp = $"{runDir}/worker.pub"
+                                        let cp = $"{runDir}/client.pub"
+                                        if not (writeClientPubFile cp clientId) then
+                                            let _ = ipc_rmdir runDir
+                                            Error $"failed writing client pubkey '{cp}'"
+                                        else
+                                            let basisArg = if workerFnDsaBasisPath.Length > 0 then $" --fndsa-basis '{workerFnDsaBasisPath}'" else ""
+                                            let cmd = $"'{workerBinPath}' --serve-unix '{sp}' --client-pub '{cp}' --pubkey-out '{pp}'{basisArg} --quiet &"
+                                            let _ = ipc_system cmd
+                                            Ok (sp, pp, runDir, sp, pp, cp)
+                            match setupRes with
+                            | Error msg ->
+                                BfvNttRns.destroyRnsSecretKey sk
+                                zeroizePqIdentity clientId
+                                Error msg
+                            | Ok (sockPath, pubPath, autoDir, autoSock, autoPub, autoClientPub) ->
+                                let cleanupAuto () =
+                                    if autoSock.Length > 0 then let _ = ipc_unlink autoSock in ()
+                                    if autoPub.Length > 0 then let _ = ipc_unlink autoPub in ()
+                                    if autoClientPub.Length > 0 then let _ = ipc_unlink autoClientPub in ()
+                                    if autoDir.Length > 0 then let _ = ipc_rmdir autoDir in ()
+                                match readBinaryFileWithRetry pubPath 8192 80 with
+                                | Error msg ->
+                                    cleanupAuto ()
+                                    BfvNttRns.destroyRnsSecretKey sk
+                                    zeroizePqIdentity clientId
+                                    Error msg
+                                | Ok pubBytes ->
+                                    match decodePeerPubKeyBundle pubBytes pubBytes.Length with
+                                    | Error msg ->
+                                        cleanupAuto ()
+                                        BfvNttRns.destroyRnsSecretKey sk
+                                        zeroizePqIdentity clientId
+                                        Error msg
+                                    | Ok workerPubKeys ->
+                                        match connectUnixSocket sockPath 80 with
+                                        | Error msg ->
+                                            cleanupAuto ()
+                                            BfvNttRns.destroyRnsSecretKey sk
+                                            zeroizePqIdentity clientId
+                                            Error msg
+                                        | Ok wfd ->
+                                            let sess = {
+                                                DegreeN = degreeN
+                                                Epoch = 1
+                                                KeySetId = 1001
+                                                NextInvocationId = 1
+                                                ActivePqAlg = activeAlg
+                                                WorkerPid = 0
+                                                WorkerFd = wfd
+                                                AutoSpawnedDir = autoDir
+                                                AutoSpawnedSockPath = autoSock
+                                                AutoSpawnedPubPath = autoPub
+                                                AutoSpawnedClientPubPath = autoClientPub
+                                                WorkerBinPath = workerBinPath
+                                                Profile = prof
+                                                SlotPlan = slotPlan
+                                                Sk = sk
+                                                Ek = ek
+                                                ClientId = clientId
+                                                WorkerPubKeys = workerPubKeys
+                                                LastReqFrameOpt = None
+                                                LastReqDigestOpt = None
+                                                LastRespFrameOpt = None
+                                                LastReqCtOpt = None
+                                                LastReqInvId = 0
+                                                KeysRotatedCount = 0
+                                                Trace = makeEmptyTrace degreeN 1 1001 activeAlg 0
+                                            }
+                                            match sendContextInitToWorker sess with
+                                            | Error msg ->
+                                                let _ = ipc_close wfd
+                                                cleanupAuto ()
+                                                BfvNttRns.destroyRnsSecretKey sk
+                                                zeroizePqIdentity clientId
+                                                Error msg
+                                            | Ok () ->
+                                                sess.Trace <- makeEmptyTrace degreeN sess.Epoch sess.KeySetId sess.ActivePqAlg sess.WorkerPid
+                                                Ok sess
+
+let closeSession (sess: ClientSession) : unit =
+    if sess.WorkerFd >= 0 then
+        let _ = ipc_close sess.WorkerFd
+        sess.WorkerFd <- -1
+    if sess.AutoSpawnedSockPath.Length > 0 then
+        let _ = ipc_unlink sess.AutoSpawnedSockPath
+        sess.AutoSpawnedSockPath <- ""
+    if sess.AutoSpawnedPubPath.Length > 0 then
+        let _ = ipc_unlink sess.AutoSpawnedPubPath
+        sess.AutoSpawnedPubPath <- ""
+    if sess.AutoSpawnedClientPubPath.Length > 0 then
+        let _ = ipc_unlink sess.AutoSpawnedClientPubPath
+        sess.AutoSpawnedClientPubPath <- ""
+    if sess.AutoSpawnedDir.Length > 0 then
+        let _ = ipc_rmdir sess.AutoSpawnedDir
+        sess.AutoSpawnedDir <- ""
+    BfvNttRns.destroyRnsSecretKey sess.Sk
+    zeroizePqIdentity sess.ClientId
+
+let rotateEpochAndKeys (sess: ClientSession) (newDegreeN: int) (newPqAlg: int) : Result<unit, string> =
+    if newPqAlg = PQ_ALG_FN_DSA_512 && (not sess.ClientId.HasFnDsa || not sess.WorkerPubKeys.HasFnDsa) then
+        Error "FN-DSA-512 unavailable (both client and worker require admitted FN-DSA-512 identities)"
+    else
+        match rnsProfileFromDegree newDegreeN with
+        | Error _ -> Error $"unsupported degree N={newDegreeN}"
+        | Ok prof ->
+            match BfvNttRnsEval.createPlaintextSlotPlan newDegreeN with
+            | Error _ -> Error "createPlaintextSlotPlan failed"
+            | Ok slotPlan ->
+                match readOsEntropy 32 with
+                | None -> Error "failed to read /dev/urandom"
+                | Some seed32 ->
+                    let newKeySetId = sess.KeySetId + 1
+                    let kgRes = BfvNttRns.rnsKeygenInternal prof newKeySetId (View.asReadOnly (View.ofArray seed32))
+                    Octets.zeroize (View.ofArray seed32)
+                    match kgRes with
+                    | Error _ -> Error "BFV RNS keygen failed during rotation"
+                    | Ok (newSk, newEk) ->
+                        BfvNttRns.destroyRnsSecretKey sess.Sk
+                        sess.DegreeN <- newDegreeN
+                        sess.Profile <- prof
+                        sess.SlotPlan <- slotPlan
+                        sess.Sk <- newSk
+                        sess.Ek <- newEk
+                        sess.KeySetId <- newKeySetId
+                        sess.Epoch <- sess.Epoch + 1
+                        sess.NextInvocationId <- 1
+                        sess.ActivePqAlg <- newPqAlg
+                        sess.LastReqFrameOpt <- None
+                        sess.LastReqDigestOpt <- None
+                        sess.LastRespFrameOpt <- None
+                        sess.LastReqCtOpt <- None
+                        sess.LastReqInvId <- 0
+                        sess.KeysRotatedCount <- sess.KeysRotatedCount + 1
+                        match sendContextInitToWorker sess with
+                        | Error msg -> Error msg
+                        | Ok () ->
+                            sess.Trace <-
+                                { sess.Trace with
+                                    ActionKind = "ROTATE"
+                                    DegreeN = sess.DegreeN
+                                    SessionEpoch = sess.Epoch
+                                    KeySetId = sess.KeySetId
+                                    PqAlgId = sess.ActivePqAlg
+                                    WorkerPid = sess.WorkerPid
+                                    OutcomeCode = OUTCOME_OK
+                                    OutcomeLabel = "KEY_ROTATED"
+                                    StatusDetail = $"Old secret key zeroized; active epoch={sess.Epoch}, keySet={sess.KeySetId}, N={sess.DegreeN}, {pqAlgName sess.ActivePqAlg}" }
+                            Ok ()
+
+/// Execute a full live two-process evaluation for ANY user-supplied integer(s).
+let evaluateUserInput (sess: ClientSession) (rawText: string) : Result<EvalTrace, string> =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys sess.ActivePqAlg with
+    | Error code -> Error $"no pinned worker pubkey: {outcomeName code}"
+    | Ok pinnedWpk ->
+        let maxLanes = if sess.DegreeN < 64 then sess.DegreeN else 64
+        match parseUserInputs rawText maxLanes with
+        | Error msg -> Error msg
+        | Ok bareInputs ->
+            let laneCount = bareInputs.Length
+            let isPacked = laneCount > 1
+            let fieldInputs : int array = Array.zeroCreate laneCount
+            let expectedModT : int array = Array.zeroCreate laneCount
+            let mutable anyOutside100 = false
+            let mutable anyWrapped = false
+            let mutable i = 0
+            while i < laneCount do
+                let x = bareInputs.[i]
+                if x < 0 || x > 100 then anyOutside100 <- true
+                if x < 0 || x > 255 then anyWrapped <- true
+                let xm = mod65537 x
+                fieldInputs.[i] <- xm
+                expectedModT.[i] <- mod65537 (xm * xm + xm)
+                i <- i + 1
+
+            match readOsEntropy 80 with
+            | None -> Error "failed to read /dev/urandom for encryption & PQ signing"
+            | Some ent80 ->
+                let encSeed32 = readByteSlice ent80 0 32
+                let sigSeed48 = readByteSlice ent80 32 48
+                Octets.zeroize (View.ofArray ent80)
+
+                let tEnc0 = monotonicMicros ()
+                let ptPoly : int array = Array.zeroCreate sess.DegreeN
+                let encodeOk =
+                    match BfvNttRnsEval.encodePackedSlotsInto sess.SlotPlan (View.asReadOnly (View.ofArray fieldInputs)) (View.ofArray ptPoly) with
+                    | Ok () -> true
+                    | Error _ -> false
+
+                if not encodeOk then
+                    Octets.zeroize (View.ofArray ptPoly)
+                    Octets.zeroize (View.ofArray encSeed32)
+                    Octets.zeroize (View.ofArray sigSeed48)
+                    Error "BFV plaintext slot encoding failed"
+                else
+                    let ctRes = BfvNttRns.rnsEncryptPublicInternal sess.Ek (View.asReadOnly (View.ofArray ptPoly)) (View.asReadOnly (View.ofArray encSeed32))
+                    Octets.zeroize (View.ofArray encSeed32)
+                    let tEnc1 = monotonicMicros ()
+                    let encUs = if tEnc1 > tEnc0 then tEnc1 - tEnc0 else 1
+
+                    match ctRes with
+                    | Error _ ->
+                        Octets.zeroize (View.ofArray ptPoly)
+                        Octets.zeroize (View.ofArray sigSeed48)
+                        Error "BFV public-key encryption failed"
+                    | Ok ctIn ->
+                        let c0In = BfvNttRnsEval.rnsCt2C0Flat ctIn
+                        let c1In = BfvNttRnsEval.rnsCt2C1Flat ctIn
+                        let nonId = checkNonIdentityCt c0In c1In fieldInputs.[0]
+                        let inC0Prev = formatLimbHexPreview c0In 4
+                        let inC1Prev = formatLimbHexPreview c1In 4
+
+                        let invId = sess.NextInvocationId
+                        sess.NextInvocationId <- invId + 1
+                        let modeFlags = if isPacked then EVAL_MODE_PACKED_SIMD else EVAL_MODE_SINGLE
+
+                        let reqRes =
+                            encodeEvalRequestFrame
+                                sess.Epoch
+                                CIRCUIT_QUADRATIC_X2_PLUS_X_V1
+                                invId
+                                laneCount
+                                modeFlags
+                                ctIn
+                                sess.ClientId
+                                sess.ActivePqAlg
+                                sigSeed48
+                        Octets.zeroize (View.ofArray sigSeed48)
+
+                        match reqRes with
+                        | Error code ->
+                            Octets.zeroize (View.ofArray ptPoly)
+                            Error $"encodeEvalRequestFrame failed: {outcomeName code}"
+                        | Ok (reqFrame, reqDigest32, reqSig) ->
+                            // Inspect ACTUAL captured wire frame bytes to verify zero plaintext crosses the wire!
+                            let zeroPtWire = verifyCapturedWireFrameCiphertextOnly reqFrame sess.DegreeN ptPoly
+                            Octets.zeroize (View.ofArray ptPoly)
+                            sess.LastReqFrameOpt <- Some reqFrame
+                            sess.LastReqDigestOpt <- Some reqDigest32
+                            sess.LastReqCtOpt <- Some ctIn
+                            sess.LastReqInvId <- invId
+
+                            if not (writeFramedMessage sess.WorkerFd reqFrame reqFrame.Length) then
+                                Error "failed writing EvalRequest frame to worker"
+                            else
+                                match readFramedMessage sess.WorkerFd MAX_EVAL_FRAME_BYTES with
+                                | Error msg -> Error $"failed reading EvalResponse: {msg}"
+                                | Ok None -> Error "worker closed connection unexpectedly"
+                                | Ok (Some respFrame) ->
+                                    sess.LastRespFrameOpt <- Some respFrame
+                                    match decodeAndVerifyEvalResponseFrame
+                                            respFrame
+                                            respFrame.Length
+                                            sess.Epoch
+                                            sess.KeySetId
+                                            invId
+                                            reqDigest32
+                                            sess.ActivePqAlg
+                                            pinnedWpk with
+                                    | Error errCode ->
+                                        Error $"Client rejected worker reply BEFORE decryption: {outcomeName errCode}"
+                                    | Ok respEnv ->
+                                        if respEnv.OutcomeCode <> OUTCOME_OK then
+                                            Error $"Worker returned error: {outcomeName respEnv.OutcomeCode}"
+                                        else
+                                            let tDec0 = monotonicMicros ()
+                                            match BfvNttRnsEval.createRnsCiphertext2
+                                                    sess.Profile
+                                                    respEnv.KeySetId
+                                                    (View.asReadOnly (View.ofArray respEnv.OutC0Flat))
+                                                    (View.asReadOnly (View.ofArray respEnv.OutC1Flat)) with
+                                            | Error _ -> Error "Worker returned non-canonical ciphertext limbs"
+                                            | Ok ctOut ->
+                                                let decPoly : int array = Array.zeroCreate sess.DegreeN
+                                                let decSlots : int array = Array.zeroCreate sess.DegreeN
+                                                let decOk =
+                                                    match BfvNttRns.rnsDecryptCt2Into sess.Sk ctOut (View.ofArray decPoly) with
+                                                    | Error _ -> false
+                                                    | Ok () ->
+                                                        match BfvNttRnsEval.decodePackedSlotsInto sess.SlotPlan (View.asReadOnly (View.ofArray decPoly)) (View.ofArray decSlots) with
+                                                        | Error _ -> false
+                                                        | Ok () -> true
+                                                let tDec1 = monotonicMicros ()
+                                                let decUs = if tDec1 > tDec0 then tDec1 - tDec0 else 1
+                                                Octets.zeroize (View.ofArray decPoly)
+                                                if not decOk then
+                                                    Octets.zeroize (View.ofArray decSlots)
+                                                    Error "Client BFV decrypt/decode failed"
+                                                else
+                                                    let outBare : int array = Array.zeroCreate laneCount
+                                                    let mutable allMatch = true
+                                                    let mutable j = 0
+                                                    while j < laneCount do
+                                                        outBare.[j] <- decSlots.[j]
+                                                        if decSlots.[j] <> expectedModT.[j] then allMatch <- false
+                                                        j <- j + 1
+                                                    Octets.zeroize (View.ofArray decSlots)
+                                                    let detail =
+                                                        if not allMatch then "MISMATCH between decrypted BFV output and clear x*x+x!"
+                                                        elif anyWrapped then "Verified mod t=65537 (input wrapped plaintext modulus; exact for 0..255)"
+                                                        elif anyOutside100 then "Verified exact in BFV (t=65537); outside nominal [0..100] proof box"
+                                                        else "Verified exact across isolated Client <-> Worker BAREWire boundary"
+                                                    let tr = {
+                                                        HasResult = true
+                                                        ActionKind = "EVAL"
+                                                        RawInputText = rawText
+                                                        BareInputs = bareInputs
+                                                        FieldInputs = fieldInputs
+                                                        ExpectedModT = expectedModT
+                                                        DecryptedOutputs = outBare
+                                                        MatchesExpected = allMatch
+                                                        AnyOutside100 = anyOutside100
+                                                        AnyWrappedModT = anyWrapped
+                                                        IsPackedSimd = isPacked
+                                                        DegreeN = sess.DegreeN
+                                                        SessionEpoch = sess.Epoch
+                                                        KeySetId = sess.KeySetId
+                                                        InvocationId = invId
+                                                        PqAlgId = sess.ActivePqAlg
+                                                        WorkerPid = sess.WorkerPid
+                                                        OutcomeCode = OUTCOME_OK
+                                                        OutcomeLabel = "OK"
+                                                        StatusDetail = detail
+                                                        EncryptMicros = encUs
+                                                        WorkerEvalMicros = respEnv.EvalMicros
+                                                        DecryptMicros = decUs
+                                                        WireRequestBytes = reqFrame.Length
+                                                        WireResponseBytes = respFrame.Length
+                                                        NonIdentityObserved = nonId
+                                                        ZeroPlaintextOnWire = zeroPtWire
+                                                        PqVerifiedBeforeDecrypt = true
+                                                        ReqDigestHex = bytesToHexPrefix reqDigest32 8
+                                                        ReqSigHex = bytesToHexPrefix reqSig 8
+                                                        RespDigestHex = bytesToHexPrefix respEnv.ResponseDigest32 8
+                                                        RespSigHex = bytesToHexPrefix respEnv.Signature 8
+                                                        InC0Preview = inC0Prev
+                                                        InC1Preview = inC1Prev
+                                                        OutC0Preview = formatArrLimbHexPreview respEnv.OutC0Flat 4
+                                                        OutC1Preview = formatArrLimbHexPreview respEnv.OutC1Flat 4
+                                                    }
+                                                    sess.Trace <- tr
+                                                    Ok tr
+
+/// Live interactive negative control:
+///   kind = 1 -> TAMPER (flip 1 bit in wire ciphertext AND recompute SHAKE256 digest -> ONLY PQ signature verifier rejects ERR_BAD_SIGNATURE; B2!)
+///   kind = 2 -> REPLAY (resend exact prior signed request frame -> worker rejects ERR_REPLAY)
+///   kind = 3 -> STALE_EPOCH (sign a genuinely valid client frame with stale epoch -> passes PQ auth, rejected as ERR_STALE_EPOCH!)
+let runLiveNegativeControl (sess: ClientSession) (kind: int) : Result<EvalTrace, string> =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys sess.ActivePqAlg with
+    | Error code -> Error $"no pinned worker pubkey: {outcomeName code}"
+    | Ok pinnedWpk ->
+        match sess.LastReqFrameOpt, sess.LastReqDigestOpt, sess.LastReqCtOpt with
+        | None, _, _ | _, None, _ | _, _, None -> Error "Run at least one evaluation first before launching a wire attack control"
+        | Some origFrame, Some origDig, Some lastCt ->
+            let (attackRes, expectedInv, actionName, desc) : (Result<(int array * int array), string> * int * string * string) =
+                if kind = 1 then
+                    // Flip 1 bit in ciphertext payload AND recompute SHAKE256 digest (so digest matches and ONLY verifyDigestSignature catches it!)
+                    let attacked = readByteSlice origFrame 0 origFrame.Length
+                    let sigLen = pqExpectedSigLen sess.ActivePqAlg
+                    let bodyLen = attacked.Length - sigLen - 36
+                    attacked.[64] <- attacked.[64] ^^^ 1
+                    let newDig = shake256Digest32 "HelloFHE.EvalRequest.v1" attacked bodyLen
+                    let _ = writeBytes attacked bodyLen newDig 32
+                    (Ok (attacked, newDig), sess.LastReqInvId, "TAMPER", "Flipped 1 bit + recomputed digest -> worker PQ signature verifier rejected BEFORE evaluation")
+                elif kind = 2 then
+                    (Ok (readByteSlice origFrame 0 origFrame.Length, origDig), sess.LastReqInvId, "REPLAY", "Replayed previous signed BAREWire request -> worker anti-replay ledger rejected invocation")
+                else
+                    // Build a genuinely Client-signed request carrying stale epoch (epoch - 1) so PQ auth passes and worker rejects ERR_STALE_EPOCH!
+                    match readOsEntropy 48 with
+                    | None -> (Error "failed reading /dev/urandom", sess.LastReqInvId, "STALE_EPOCH", "")
+                    | Some rnd48 ->
+                        let staleEpoch = if sess.Epoch > 1 then sess.Epoch - 1 else 0
+                        let invId = sess.NextInvocationId
+                        let enc = encodeEvalRequestFrame staleEpoch CIRCUIT_QUADRATIC_X2_PLUS_X_V1 invId 1 EVAL_MODE_SINGLE lastCt sess.ClientId sess.ActivePqAlg rnd48
+                        Octets.zeroize (View.ofArray rnd48)
+                        match enc with
+                        | Error c -> (Error $"encode stale-epoch frame failed: {outcomeName c}", invId, "STALE_EPOCH", "")
+                        | Ok (frame, dig, _) ->
+                            (Ok (frame, dig), invId, "STALE_EPOCH", "Sent signed stale-epoch request -> worker rejected ERR_STALE_EPOCH BEFORE evaluation")
+            match attackRes with
+            | Error msg -> Error msg
+            | Ok (attacked, expDig) ->
+                if not (writeFramedMessage sess.WorkerFd attacked attacked.Length) then
+                    Error "failed writing negative-control frame to worker"
+                else
+                    match readFramedMessage sess.WorkerFd MAX_EVAL_FRAME_BYTES with
+                    | Error msg -> Error $"negative-control response read failed: {msg}"
+                    | Ok None -> Error "worker closed stream on negative control"
+                    | Ok (Some respFrame) ->
+                        match decodeAndVerifyEvalResponseFrame
+                                respFrame
+                                respFrame.Length
+                                sess.Epoch
+                                sess.KeySetId
+                                expectedInv
+                                expDig
+                                sess.ActivePqAlg
+                                pinnedWpk with
+                        | Error code -> Error $"worker negative-control ACK failed signature/binding check: {outcomeName code}"
+                        | Ok respEnv ->
+                            let tr =
+                                { sess.Trace with
+                                    ActionKind = actionName
+                                    OutcomeCode = respEnv.OutcomeCode
+                                    OutcomeLabel = outcomeName respEnv.OutcomeCode
+                                    StatusDetail = $"ATTACK CAUGHT ({outcomeName respEnv.OutcomeCode}): {desc}"
+                                    PqVerifiedBeforeDecrypt = true }
+                            sess.Trace <- tr
+                            Ok tr

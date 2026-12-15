@@ -1,0 +1,351 @@
+///{ Isolated TEST-ONLY Increment 6 Two-Process Boundary & Decryption-Reaction Oracle Suite (HelloFHE #6).
+     Compiled strictly as a test binary (HelloFHE.ProcessBoundaryTests.fidproj) — NEVER linked into
+     production hellofhe-worker or hellofhe-tui (B2).
+     Every signature negative control recomputes SHAKE256 digests and matches embedded public keys so
+     ONLY `verifyDigestSignature` catches it (fault-injection sensitive; deleting signature verification fails!).
+     Decryption-reaction oracle verifies:
+       (a) Unperturbed ciphertexts under two distinct keys skA, skB both decrypt identically to 6 (0 difference!).
+       (b) Adding identical c1 perturbation delta to BOTH ciphertexts causes distinct decryption outputs (dA <> dB)
+           governed by s_A[0] vs s_B[0] (deleting perturbation fails dA <> dB!).
+       (c) Production decodeAndVerifyEvalResponseFrame rejects a tampered+re-digested signed response with exact
+           OUTCOME_ERR_BAD_SIGNATURE BEFORE decryption!
+     Also verifies worker-side out-of-band client-key pinning (rejecting a rogue higher-epoch ContextInit; B3).
+}///
+module HelloFHE.ProcessBoundaryTests
+
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Fhe.BfvNttRns
+open HelloFHE.Protocol
+open HelloFHE.BareWireEnvelope
+open HelloFHE.PosixIpc
+open HelloFHE.TuiSession
+
+/// Test-only secret-key-dependent decryption-reaction oracle + digest-recomputed signature gate (B1 & B2).
+let runSecretDependentDecryptionReactionOracle (sess: ClientSession) : bool =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys sess.ActivePqAlg, sess.LastRespFrameOpt, sess.LastReqDigestOpt with
+    | Ok pinnedWpk, Some genuineResp, Some reqDig ->
+        // Half A (Fault-injection-sensitive PQ signature gate):
+        // Flip 1 bit inside ciphertext payload of a REAL signed worker response AND RECOMPUTE wireDigest so
+        // wireDigest == calcDigest PASSES and bytesEqualExact wpk pinnedWpk PASSES -> ONLY verifyDigestSignature
+        // can reject it with exact OUTCOME_ERR_BAD_SIGNATURE BEFORE decryption!
+        let wpkLen = readU32Le genuineResp 52
+        let sigLen = pqExpectedSigLen sess.ActivePqAlg
+        let bodyLen = genuineResp.Length - sigLen - 36
+        let ctStart = 92 + wpkLen
+        if ctStart + 16 >= bodyLen then false
+        else
+            let tamperedResp = readByteSlice genuineResp 0 genuineResp.Length
+            tamperedResp.[ctStart + 4] <- tamperedResp.[ctStart + 4] ^^^ 1
+            let newDig = shake256Digest32 "HelloFHE.EvalResponse.v1" tamperedResp bodyLen
+            let _ = writeBytes tamperedResp bodyLen newDig 32
+            let gateExactBadSig =
+                match decodeAndVerifyEvalResponseFrame
+                        tamperedResp
+                        tamperedResp.Length
+                        sess.Epoch
+                        sess.KeySetId
+                        sess.LastReqInvId
+                        reqDig
+                        sess.ActivePqAlg
+                        pinnedWpk with
+                | Error code -> code = OUTCOME_ERR_BAD_SIGNATURE
+                | Ok _ -> false
+
+            // Half B (Non-vacuous secret-key-dependent feedback channel):
+            // Encrypt the SAME bare plaintext (6) independently under two distinct keys (skA, ekA) and (skB, ekB).
+            // 1. Unperturbed control: Decrypt(skA, ctA) = 6 AND Decrypt(skB, ctB) = 6 (IDENTICAL -> 0 diff!).
+            // 2. Identical c1 perturbation delta applied to BOTH ctA and ctB: because BFV phase is c0 + c1*s mod Q,
+            //    adding delta to c1.[0] shifts phase by delta * s[0], producing DISTINCT decryption reactions across
+            //    skA vs skB! (Deleting the perturbation leaves dA = 6 = dB, so dA <> dB fails!)
+            let prof256 = BfvNttRnsEval.bfvRnsProfile256 ()
+            let seedA : int array = Array.zeroCreate 32
+            let seedB : int array = Array.zeroCreate 32
+            let encSeedA : int array = Array.zeroCreate 32
+            let encSeedB : int array = Array.zeroCreate 32
+            let mutable k = 0
+            while k < 32 do
+                seedA.[k] <- (k * 17 + 3) &&& 255
+                seedB.[k] <- (k * 31 + 91) &&& 255
+                encSeedA.[k] <- (k * 7 + 55) &&& 255
+                encSeedB.[k] <- (k * 13 + 77) &&& 255
+                k <- k + 1
+            match BfvNttRns.rnsKeygenInternal prof256 2001 (View.asReadOnly (View.ofArray seedA)),
+                  BfvNttRns.rnsKeygenInternal prof256 2002 (View.asReadOnly (View.ofArray seedB)) with
+            | Ok (skA, ekA), Ok (skB, ekB) ->
+                let pt0 : int array = Array.zeroCreate 256
+                pt0.[0] <- 6
+                let ctARes = BfvNttRns.rnsEncryptPublicInternal ekA (View.asReadOnly (View.ofArray pt0)) (View.asReadOnly (View.ofArray encSeedA))
+                let ctBRes = BfvNttRns.rnsEncryptPublicInternal ekB (View.asReadOnly (View.ofArray pt0)) (View.asReadOnly (View.ofArray encSeedB))
+                let secretLeakDetected =
+                    match ctARes, ctBRes with
+                    | Ok ctA, Ok ctB ->
+                        let unpA : int array = Array.zeroCreate 256
+                        let unpB : int array = Array.zeroCreate 256
+                        let okUnpA = match BfvNttRns.rnsDecryptCt2Into skA ctA (View.ofArray unpA) with | Ok () -> true | Error _ -> false
+                        let okUnpB = match BfvNttRns.rnsDecryptCt2Into skB ctB (View.ofArray unpB) with | Ok () -> true | Error _ -> false
+                        // Control 1: Unperturbed ciphertexts MUST decrypt identically across ALL 256 coefficients ([6, 0, ..., 0])!
+                        let mutable unperturbedIdentical = okUnpA && okUnpB
+                        let mutable uj = 0
+                        while uj < 256 && unperturbedIdentical do
+                            let expU = if uj = 0 then 6 else 0
+                            if unpA.[uj] <> expU || unpB.[uj] <> expU then unperturbedIdentical <- false
+                            uj <- uj + 1
+                        Octets.zeroize (View.ofArray unpA)
+                        Octets.zeroize (View.ofArray unpB)
+
+                        let perturbC1 (ct: BfvRnsCiphertext2) (ksId: int) : Result<BfvRnsCiphertext2, BfvError> =
+                            let c0 = BfvNttRnsEval.rnsCt2C0Flat ct
+                            let c1 = BfvNttRnsEval.rnsCt2C1Flat ct
+                            let c0Arr : int array = Array.zeroCreate (View.length c0)
+                            let c1Pert : int array = Array.zeroCreate (View.length c1)
+                            let mutable i = 0
+                            while i < View.length c0 do
+                                c0Arr.[i] <- c0.[i]
+                                c1Pert.[i] <- c1.[i]
+                                i <- i + 1
+                            // Add Delta = floor(Q / t) mod q_limb to c1.[0] across all 4 Q limbs:
+                            // BFV phase shifts by exactly Delta * s(X), so unauthenticated decryption yields
+                            // pt(X) + s(X) mod 65537 — directly leaking the ternary secret key polynomial s(X)!
+                            let qPrimes : int array = [ 1073692673; 1073643521; 1073479681; 1073430529 ]
+                            let mutable limb = 0
+                            while limb < 4 do
+                                let off = limb * 256
+                                let deltaL =
+                                    match BfvNttRnsEval.rnsLimbQDelta limb with
+                                    | Ok d -> d
+                                    | Error _ -> 0
+                                c1Pert.[off] <- (c1Pert.[off] + deltaL) % qPrimes.[limb]
+                                limb <- limb + 1
+                            BfvNttRnsEval.createRnsCiphertext2 prof256 ksId (View.asReadOnly (View.ofArray c0Arr)) (View.asReadOnly (View.ofArray c1Pert))
+
+                        match perturbC1 ctA 2001, perturbC1 ctB 2002 with
+                        | Ok ctAPert, Ok ctBPert ->
+                            let outA : int array = Array.zeroCreate 256
+                            let outB : int array = Array.zeroCreate 256
+                            let okA = match BfvNttRns.rnsDecryptCt2Into skA ctAPert (View.ofArray outA) with | Ok () -> true | Error _ -> false
+                            let okB = match BfvNttRns.rnsDecryptCt2Into skB ctBPert (View.ofArray outB) with | Ok () -> true | Error _ -> false
+                            // Control 2: Adding constant delta to c1.[0] adds delta * s_A(X) vs delta * s_B(X) to the phase,
+                            // causing secret-key-dependent divergence across >= 32 ring coefficients (0 diff if perturbation removed!).
+                            let mutable diffCount = 0
+                            let mutable dj = 0
+                            while dj < 256 do
+                                if outA.[dj] <> outB.[dj] then diffCount <- diffCount + 1
+                                dj <- dj + 1
+                            let perturbedDiffers = okA && okB && diffCount >= 32
+                            Octets.zeroize (View.ofArray outA)
+                            Octets.zeroize (View.ofArray outB)
+                            unperturbedIdentical && perturbedDiffers
+                        | _ -> false
+                    | _ -> false
+                BfvNttRns.destroyRnsSecretKey skA
+                BfvNttRns.destroyRnsSecretKey skB
+                gateExactBadSig && secretLeakDetected
+            | _ -> false
+    | _ -> false
+
+/// Negative control (B1 + B2): place the REAL pinnedWorkerPk in the response frame's `wpk` field,
+/// recompute the SHAKE256 digest, and sign with a DIFFERENT rogue ML-DSA-65 keypair!
+/// Both `wireDigest == calcDigest` and `bytesEqualExact wpk pinnedWorkerPk` PASS -> ONLY `verifyDigestSignature`
+/// catches it and returns exact OUTCOME_ERR_BAD_SIGNATURE BEFORE decryption!
+let runWrongWorkerKeyResponseControl (sess: ClientSession) : bool =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys PQ_ALG_ML_DSA_65, sess.LastReqDigestOpt, readOsEntropy 80 with
+    | Ok pinnedWpk, Some reqDig, Some ent80 ->
+        let rogueSeed32 = readByteSlice ent80 0 32
+        let rnd48 = readByteSlice ent80 32 48
+        Octets.zeroize (View.ofArray ent80)
+        match createMlDsa65Identity rogueSeed32 with
+        | Error _ ->
+            Octets.zeroize (View.ofArray rogueSeed32)
+            Octets.zeroize (View.ofArray rnd48)
+            false
+        | Ok rogueWorkerId ->
+            Octets.zeroize (View.ofArray rogueSeed32)
+            // Build frame carrying PINNED worker pk in wpk field, recompute digest, sign with ROGUE secret key!
+            let forgedId = { rogueWorkerId with MlDsaPk = pinnedWpk }
+            let rogueFrameRes =
+                encodeEvalResponseFrame
+                    sess.Epoch
+                    sess.KeySetId
+                    CIRCUIT_QUADRATIC_X2_PLUS_X_V1
+                    sess.Profile.ProfileId
+                    sess.DegreeN
+                    sess.LastReqInvId
+                    1
+                    EVAL_MODE_SINGLE
+                    OUTCOME_OK
+                    100
+                    reqDig
+                    None
+                    forgedId
+                    PQ_ALG_ML_DSA_65
+                    rnd48
+            zeroizePqIdentity rogueWorkerId
+            Octets.zeroize (View.ofArray rnd48)
+            match rogueFrameRes with
+            | Error _ -> false
+            | Ok rogueFrame ->
+                match decodeAndVerifyEvalResponseFrame
+                        rogueFrame
+                        rogueFrame.Length
+                        sess.Epoch
+                        sess.KeySetId
+                        sess.LastReqInvId
+                        reqDig
+                        PQ_ALG_ML_DSA_65
+                        pinnedWpk with
+                | Error code -> code = OUTCOME_ERR_BAD_SIGNATURE
+                | Ok _ -> false
+    | _ -> false
+
+/// Negative control (B3): send a higher-epoch ContextInit signed by a DIFFERENT rogue client key ->
+/// Worker enforces out-of-band --client-pub pin (zero TOFU) and rejects with exact OUTCOME_ERR_BAD_SIGNATURE!
+let runRogueClientTakeoverControl (sess: ClientSession) : bool =
+    match pinnedPeerPkForAlg sess.WorkerPubKeys PQ_ALG_ML_DSA_65, readOsEntropy 80 with
+    | Ok pinnedWpk, Some ent80 ->
+        let rogueSeed32 = readByteSlice ent80 0 32
+        let rnd48 = readByteSlice ent80 32 48
+        Octets.zeroize (View.ofArray ent80)
+        match createMlDsa65Identity rogueSeed32 with
+        | Error _ ->
+            Octets.zeroize (View.ofArray rogueSeed32)
+            Octets.zeroize (View.ofArray rnd48)
+            false
+        | Ok rogueClientId ->
+            Octets.zeroize (View.ofArray rogueSeed32)
+            let pubCtx = BfvNttRns.rnsEncryptionPublicContext sess.Ek
+            let rogueInitEpoch = sess.Epoch + 10
+            let initRes = encodeContextInitFrame rogueInitEpoch CIRCUIT_QUADRATIC_X2_PLUS_X_V1 pubCtx rogueClientId PQ_ALG_ML_DSA_65 rnd48
+            zeroizePqIdentity rogueClientId
+            Octets.zeroize (View.ofArray rnd48)
+            match initRes with
+            | Error _ -> false
+            | Ok rogueInitFrame ->
+                let sigLen = pqExpectedSigLen PQ_ALG_ML_DSA_65
+                let reqDig = readByteSlice rogueInitFrame (rogueInitFrame.Length - sigLen - 36) 32
+                if not (writeFramedMessage sess.WorkerFd rogueInitFrame rogueInitFrame.Length) then false
+                else
+                    match readFramedMessage sess.WorkerFd MAX_EVAL_FRAME_BYTES with
+                    | Ok (Some resp) ->
+                        match decodeAndVerifyEvalResponseFrame resp resp.Length rogueInitEpoch sess.KeySetId 0 reqDig PQ_ALG_ML_DSA_65 pinnedWpk with
+                        | Ok env -> env.OutcomeCode = OUTCOME_ERR_BAD_SIGNATURE
+                        | Error _ -> false
+                    | _ -> false
+    | _ -> false
+
+[<EntryPoint>]
+let main (argv: string array) : int =
+    if argv.Length < 1 then
+        Console.writeln "Usage: hellofhe-proc6-tests <workerBinPath> [<clientFnDsaBasis> <workerFnDsaBasis>]"
+        2
+    else
+        let workerBin = argv.[0]
+        let clientBasis = if argv.Length >= 3 then argv.[1] else ""
+        let workerBasis = if argv.Length >= 3 then argv.[2] else ""
+        let mutable passed = 0
+        let mutable failed = 0
+        let record (ok: bool) (label: string) =
+            if ok then
+                passed <- passed + 1
+                Console.writeln $"PROC6:OK:{label}"
+            else
+                failed <- failed + 1
+                Console.writeln $"PROC6:FAIL:{label}"
+
+        match startSession workerBin None None clientBasis workerBasis 8192 PQ_ALG_ML_DSA_65 with
+        | Error msg ->
+            Console.writeln $"PROC6:FAIL:startSession:{msg}"
+            1
+        | Ok sess ->
+            record (sess.WorkerPid > 0 && sess.WorkerPid <> ipc_getpid ()) "distinct_worker_os_pid"
+            record (sess.WorkerPubKeys.MlDsaPk.Length = 1952 && not (bytesEqualExact sess.WorkerPubKeys.MlDsaPk sess.ClientId.MlDsaPk)) "out_of_band_pinned_distinct_worker_mldsa_key"
+
+            match evaluateUserInput sess "6" with
+            | Ok tr ->
+                record (tr.MatchesExpected && tr.DecryptedOutputs.Length = 1 && tr.DecryptedOutputs.[0] = 42 && tr.NonIdentityObserved && tr.ZeroPlaintextOnWire && tr.PqVerifiedBeforeDecrypt) "eval_6_to_42_n8192_mldsa65"
+            | Error _ -> record false "eval_6_to_42_n8192_mldsa65"
+
+            match evaluateUserInput sess "17" with
+            | Ok tr -> record (tr.MatchesExpected && tr.DecryptedOutputs.Length = 1 && tr.DecryptedOutputs.[0] = 306) "eval_arbitrary_17_to_306"
+            | Error _ -> record false "eval_arbitrary_17_to_306"
+
+            match evaluateUserInput sess "-5" with
+            | Ok tr -> record (tr.MatchesExpected && tr.DecryptedOutputs.Length = 1 && tr.DecryptedOutputs.[0] = 20) "eval_negative_minus5_to_20"
+            | Error _ -> record false "eval_negative_minus5_to_20"
+
+            match evaluateUserInput sess "3, 6, 19, 99" with
+            | Ok tr ->
+                let okVec =
+                    tr.MatchesExpected && tr.IsPackedSimd && tr.DecryptedOutputs.Length = 4
+                    && tr.DecryptedOutputs.[0] = 12 && tr.DecryptedOutputs.[1] = 42
+                    && tr.DecryptedOutputs.[2] = 380 && tr.DecryptedOutputs.[3] = 9900
+                record okVec "eval_packed_simd_3_6_19_99"
+            | Error _ -> record false "eval_packed_simd_3_6_19_99"
+
+            // Negative controls on request path (digest-recomputed tamper tests verifyDigestSignature directly!)
+            match runLiveNegativeControl sess 1 with
+            | Ok tr -> record (tr.OutcomeCode = OUTCOME_ERR_BAD_SIGNATURE) "neg_tampered_redigested_request_bad_sig"
+            | Error _ -> record false "neg_tampered_redigested_request_bad_sig"
+
+            match runLiveNegativeControl sess 2 with
+            | Ok tr -> record (tr.OutcomeCode = OUTCOME_ERR_REPLAY) "neg_replay_rejected"
+            | Error _ -> record false "neg_replay_rejected"
+
+            match runLiveNegativeControl sess 3 with
+            | Ok tr -> record (tr.OutcomeCode = OUTCOME_ERR_STALE_EPOCH) "neg_signed_stale_epoch_rejected"
+            | Error _ -> record false "neg_signed_stale_epoch_rejected"
+
+            // Signed wrong-keySetId negative control: passes PQ auth, worker rejects exact OUTCOME_ERR_WRONG_KEYSET!
+            let wrongKsOk =
+                match pinnedPeerPkForAlg sess.WorkerPubKeys sess.ActivePqAlg, sess.LastReqCtOpt, readOsEntropy 48 with
+                | Ok pinnedWpk, Some ctIn, Some rnd48 ->
+                    let wrongKsCtRes =
+                        BfvNttRnsEval.createRnsCiphertext2
+                            sess.Profile
+                            (sess.KeySetId + 77)
+                            (BfvNttRnsEval.rnsCt2C0Flat ctIn)
+                            (BfvNttRnsEval.rnsCt2C1Flat ctIn)
+                    let ok =
+                        match wrongKsCtRes with
+                        | Error _ -> false
+                        | Ok wrongCt ->
+                            let invId = sess.NextInvocationId
+                            match encodeEvalRequestFrame sess.Epoch CIRCUIT_QUADRATIC_X2_PLUS_X_V1 invId 1 EVAL_MODE_SINGLE wrongCt sess.ClientId sess.ActivePqAlg rnd48 with
+                            | Error _ -> false
+                            | Ok (frame, dig, _) ->
+                                if writeFramedMessage sess.WorkerFd frame frame.Length then
+                                    match readFramedMessage sess.WorkerFd MAX_EVAL_FRAME_BYTES with
+                                    | Ok (Some resp) ->
+                                        match decodeAndVerifyEvalResponseFrame resp resp.Length sess.Epoch sess.KeySetId invId dig sess.ActivePqAlg pinnedWpk with
+                                        | Ok env -> env.OutcomeCode = OUTCOME_ERR_WRONG_KEYSET
+                                        | Error _ -> false
+                                    | _ -> false
+                                else false
+                    Octets.zeroize (View.ofArray rnd48)
+                    ok
+                | _ -> false
+            record wrongKsOk "neg_signed_wrong_keyset_rejected"
+
+            // Worker-side out-of-band client-key pin control (B3: rogue client higher-epoch ContextInit rejected!)
+            record (runRogueClientTakeoverControl sess) "neg_rogue_client_takeover_rejected_zero_tofu"
+
+            // Response-path controls (client rejects BEFORE decryption; BOTH exercise verifyDigestSignature directly!)
+            record (runWrongWorkerKeyResponseControl sess) "neg_wrong_worker_key_rejected_by_sig_verifier"
+            record (runSecretDependentDecryptionReactionOracle sess) "neg_redigested_response_bad_sig_and_secret_dependent_oracle"
+
+            // Dual PQ FN-DSA-512 with TWO DISTINCT admitted identities (clientBasis != workerBasis!)
+            if clientBasis.Length > 0 && workerBasis.Length > 0 then
+                record (sess.ClientId.HasFnDsa && sess.WorkerPubKeys.HasFnDsa && not (bytesEqualExact sess.ClientId.FnDsaPk sess.WorkerPubKeys.FnDsaPk)) "distinct_client_and_worker_fndsa512_keys"
+                match rotateEpochAndKeys sess 8192 PQ_ALG_FN_DSA_512 with
+                | Error _ -> record false "dual_pq_fndsa512_rotate"
+                | Ok () ->
+                    record (sess.ActivePqAlg = PQ_ALG_FN_DSA_512 && sess.Epoch = 2) "dual_pq_fndsa512_rotate"
+                    match evaluateUserInput sess "6, 25" with
+                    | Ok tr ->
+                        record (tr.MatchesExpected && tr.PqAlgId = PQ_ALG_FN_DSA_512 && tr.DecryptedOutputs.[0] = 42 && tr.DecryptedOutputs.[1] = 650) "dual_pq_fndsa512_eval_6_25"
+                    | Error _ -> record false "dual_pq_fndsa512_eval_6_25"
+
+            closeSession sess
+            Console.writeln $"PROC6:SUMMARY:passed={passed}:failed={failed}"
+            if failed = 0 then 0 else 1

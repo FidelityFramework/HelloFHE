@@ -1,0 +1,33 @@
+[package]
+name = "HelloFHE.Tui"
+version = "0.2.0"
+description = "Interactive Native Clef TUI & Two-Process Client for HelloFHE (Increment 6, Clef.Terminal + BAREWire PQ boundary)"
+
+[compilation]
+target = "executable"
+
+[platform]
+os = "linux"
+arch = "x86_64"
+word_size = 64
+
+[dependencies]
+Clef.Terminal = { path = "../Clef.CommandLine/src/Clef.Terminal/Clef.Terminal.fidproj" }
+Fidelity.Cryptography.Core = { path = "../Fidelity.Cryptography/src/Core/Fidelity.Cryptography.Core.fidproj" }
+Fidelity.Cryptography.Hash = { path = "../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
+Fidelity.Cryptography.Lattice = { path = "../Fidelity.Cryptography/src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
+Fidelity.Cryptography.Random = { path = "../Fidelity.Cryptography/src/Random/Fidelity.Cryptography.Random.fidproj" }
+Fidelity.Cryptography.Fhe.Eval = { path = "../Fidelity.Cryptography/src/Fhe/Fidelity.Cryptography.Fhe.Eval.fidproj" }
+Fidelity.Cryptography.Fhe = { path = "../Fidelity.Cryptography/src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+Fidelity.Cryptography.Signature = { path = "../Fidelity.Cryptography/src/Signature/Fidelity.Cryptography.Signature.fidproj" }
+
+[build]
+sources = [
+  "src/Protocol.clef",
+  "src/BareWireEnvelope.clef",
+  "src/PosixIpc.clef",
+  "src/TuiSession.clef",
+  "src/TuiMain.clef",
+]
+output = "hellofhe-tui"
+output_kind = "executable"

@@ -978,8 +978,212 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
             Console.WriteLine($"  - {n}")
         if failed = 0 then 0 else 1
 
+let private extractAdmittedFnDsa512BasisText (cryptoRoot: string) (entryIndex: int) : Result<string, string> =
+    let katPath =
+        Path.Combine(
+            cryptoRoot,
+            "artifacts/upstream-cache/fixed-point-fndsa-fxp-falcon-py/84002969906f4ec97964bc1eccc3f252e29b77d8/scripts/sign_KAT.py")
+    if not (File.Exists(katPath)) then
+        Error $"Pinned sign_KAT.py not found at '{katPath}'."
+    else
+        let src = File.ReadAllText(katPath)
+        let marker = "sign_KAT512 = ["
+        let sIdx = src.IndexOf(marker, StringComparison.Ordinal)
+        if sIdx < 0 then Error "Could not locate sign_KAT512 in sign_KAT.py"
+        else
+            // Walk entryIndex '{' blocks inside sign_KAT512
+            let mutable pos = sIdx + marker.Length
+            let mutable cur = 0
+            let mutable foundStart = -1
+            let mutable foundEnd = -1
+            while pos < src.Length && foundEnd < 0 do
+                if src.[pos] = '{' then
+                    let bStart = pos
+                    let mutable depth = 1
+                    pos <- pos + 1
+                    while pos < src.Length && depth > 0 do
+                        if src.[pos] = '{' then depth <- depth + 1
+                        elif src.[pos] = '}' then depth <- depth - 1
+                        pos <- pos + 1
+                    if cur = entryIndex then
+                        foundStart <- bStart
+                        foundEnd <- pos
+                    cur <- cur + 1
+                else
+                    pos <- pos + 1
+            if foundStart < 0 || foundEnd < 0 then Error $"Could not find sign_KAT512[{entryIndex}]"
+            else
+                let block = src.Substring(foundStart, foundEnd - foundStart)
+                let extractPoly (field: string) : Result<string, string> =
+                    let key = $"\"{field}\":"
+                    let kIdx = block.IndexOf(key, StringComparison.Ordinal)
+                    if kIdx < 0 then Error $"Missing field '{field}'"
+                    else
+                        let lb = block.IndexOf('[', kIdx)
+                        let rb = block.IndexOf(']', lb)
+                        if lb < 0 || rb < 0 then Error $"Malformed list for '{field}'"
+                        else Ok (block.Substring(lb + 1, rb - lb - 1).Replace("\n", " ").Replace("\r", " ").Trim())
+                match extractPoly "f", extractPoly "g", extractPoly "F", extractPoly "G" with
+                | Ok f, Ok g, Ok bigF, Ok bigG -> Ok $"{f}\n{g}\n{bigF}\n{bigG}\n"
+                | Error e, _, _, _ | _, Error e, _, _ | _, _, Error e, _ | _, _, _, Error e -> Error e
+
+let private runProcessBoundarySuite (repoRoot: string) : int =
+    let mutable passed = 0
+    let mutable failed = 0
+    let notes = ResizeArray<string>()
+    let record (ok: bool) (label: string) (detail: string) =
+        if ok then passed <- passed + 1
+        else
+            failed <- failed + 1
+            notes.Add($"FAIL {label}: {detail}")
+
+    match resolveExecutable "clef" [ "/home/hhh/.local/bin/clef"; "/usr/local/bin/clef" ] with
+    | None ->
+        Console.WriteLine("[FAIL] HelloFHE Increment 6: clef executable not found on PATH.")
+        1
+    | Some clefBin ->
+        let tempDir = Path.Combine(Path.GetTempPath(), $"hellofhe-inc6-val-{Guid.NewGuid():N}")
+        Directory.CreateDirectory(tempDir) |> ignore
+        try
+            let workerBin = Path.Combine(tempDir, "hellofhe-worker")
+            let tuiBin = Path.Combine(tempDir, "hellofhe-tui")
+            let testBin = Path.Combine(tempDir, "hellofhe-proc6-tests")
+            let workerProj = Path.Combine(repoRoot, "HelloFHE.Worker.fidproj")
+            let tuiProj = Path.Combine(repoRoot, "HelloFHE.Tui.fidproj")
+            let testProj = Path.Combine(repoRoot, "tests/HelloFHE.ProcessBoundaryTests.fidproj")
+
+            // 1. Compile strictly isolated hellofhe-worker, production hellofhe-tui, and isolated test-only hellofhe-proc6-tests
+            match runProcess clefBin repoRoot [ "compile"; workerProj; "-o"; workerBin ] 120000 None with
+            | Ok r when not r.TimedOut && r.ExitCode = 0 && File.Exists(workerBin) ->
+                record true "Compile HelloFHE.Worker.fidproj" "Built standalone hellofhe-worker binary"
+            | Ok r -> record false "Compile HelloFHE.Worker.fidproj" $"exit={r.ExitCode} stderr={r.StdErr}"
+            | Error e -> record false "Compile HelloFHE.Worker.fidproj" e
+
+            match runProcess clefBin repoRoot [ "compile"; tuiProj; "-o"; tuiBin ] 120000 None with
+            | Ok r when not r.TimedOut && r.ExitCode = 0 && File.Exists(tuiBin) ->
+                record true "Compile HelloFHE.Tui.fidproj" "Built production interactive hellofhe-tui binary"
+            | Ok r -> record false "Compile HelloFHE.Tui.fidproj" $"exit={r.ExitCode} stderr={r.StdErr}"
+            | Error e -> record false "Compile HelloFHE.Tui.fidproj" e
+
+            match runProcess clefBin repoRoot [ "compile"; testProj; "-o"; testBin ] 120000 None with
+            | Ok r when not r.TimedOut && r.ExitCode = 0 && File.Exists(testBin) ->
+                record true "Compile HelloFHE.ProcessBoundaryTests.fidproj" "Built isolated test-only hellofhe-proc6-tests binary"
+            | Ok r -> record false "Compile HelloFHE.ProcessBoundaryTests.fidproj" $"exit={r.ExitCode} stderr={r.StdErr}"
+            | Error e -> record false "Compile HelloFHE.ProcessBoundaryTests.fidproj" e
+
+            // 2. Positive + Negative ELF symbol isolation gate (FHE-ADL-S03 + B2):
+            //    - Positive control: hellofhe-tui MUST match BFV decrypt symbols (proving the nm filter is live!)
+            //    - Production isolation: hellofhe-tui MUST have 0 test-only DecryptionReaction oracle symbols
+            //    - Worker isolation: hellofhe-worker MUST have 0 BFV decrypt/secret-key/keygen/encrypt symbols
+            let isForbiddenBfvSecretSym (line: string) =
+                let l = line.ToLowerInvariant()
+                l.Contains("decrypt")
+                || l.Contains("bfvrnssecretkey")
+                || l.Contains("bfvsecretkey")
+                || l.Contains("rnskeygen")
+                || l.Contains("rnsencrypt")
+                || l.Contains("destroyrnssecretkey")
+
+            if File.Exists(workerBin) && File.Exists(tuiBin) && File.Exists(testBin) then
+                match runProcess "nm" repoRoot [ "-C"; tuiBin ] 30000 None,
+                      runProcess "nm" repoRoot [ "-C"; workerBin ] 30000 None,
+                      runProcess "nm" repoRoot [ "-C"; testBin ] 30000 None with
+                | Ok rTui, Ok rWrk, Ok rTest when not rTui.TimedOut && rTui.ExitCode = 0 && not rWrk.TimedOut && rWrk.ExitCode = 0 && not rTest.TimedOut && rTest.ExitCode = 0 ->
+                    let tuiLines = rTui.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    let wrkLines = rWrk.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    let testLines = rTest.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    let tuiBfvSecretMatches = tuiLines |> Array.filter isForbiddenBfvSecretSym
+                    let tuiTestOracleMatches = tuiLines |> Array.filter (fun l -> l.ToLowerInvariant().Contains("decryptionreaction"))
+                    let testBinaryOracleMatches = testLines |> Array.filter (fun l -> l.ToLowerInvariant().Contains("decryptionreaction"))
+                    let wrkForbidden = wrkLines |> Array.filter isForbiddenBfvSecretSym
+                    record (tuiBfvSecretMatches.Length > 0) "ELF filter positive control (hellofhe-tui links client decrypt)" $"tuiMatches={tuiBfvSecretMatches.Length}"
+                    record (testBinaryOracleMatches.Length > 0) "ELF oracle filter positive control (hellofhe-proc6-tests links oracle)" $"testOracleMatches={testBinaryOracleMatches.Length}"
+                    record (tuiTestOracleMatches.Length = 0) "Production hellofhe-tui has 0 test-only decryption-reaction oracle symbols" $"oracleMatches={tuiTestOracleMatches.Length}"
+                    record (wrkForbidden.Length = 0) "Worker ELF zero-decrypt/secret-key linkage" $"workerForbiddenMatches={wrkForbidden.Length}"
+                    if tuiBfvSecretMatches.Length > 0 && testBinaryOracleMatches.Length > 0 && tuiTestOracleMatches.Length = 0 && wrkForbidden.Length = 0 then
+                        notes.Add($"ELF isolation gate (FHE-ADL-S03): hellofhe-tui positive={tuiBfvSecretMatches.Length} decrypt/secret syms & 0 test-oracle syms (test binary positive={testBinaryOracleMatches.Length}); hellofhe-worker=0 BFV secret/decrypt syms.")
+                | _ -> record false "ELF symbol isolation gate" "nm failed on worker, tui, or test binary"
+
+            // 3. Extract TWO DISTINCT oracle-admitted FN-DSA-512 bases (kat512[1] for Client, kat512[6] for Worker)
+            let cryptoRoot = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+            let clientBasisPath = Path.Combine(tempDir, "client-fndsa512.txt")
+            let workerBasisPath = Path.Combine(tempDir, "worker-fndsa512.txt")
+            let hasDistinctFnDsaBases =
+                match extractAdmittedFnDsa512BasisText cryptoRoot 1, extractAdmittedFnDsa512BasisText cryptoRoot 6 with
+                | Ok cTxt, Ok wTxt when cTxt <> wTxt ->
+                    File.WriteAllText(clientBasisPath, cTxt)
+                    File.WriteAllText(workerBasisPath, wTxt)
+                    true
+                | _ -> false
+            record hasDistinctFnDsaBases "Extract two distinct oracle-admitted FN-DSA-512 bases (Client != Worker)" $"hasDistinct={hasDistinctFnDsaBases}"
+
+            if File.Exists(workerBin) && File.Exists(testBin) then
+                let suiteArgs =
+                    if hasDistinctFnDsaBases then [ workerBin; clientBasisPath; workerBasisPath ]
+                    else [ workerBin ]
+                match runProcess testBin repoRoot suiteArgs 120000 None with
+                | Ok r when not r.TimedOut && r.ExitCode = 0 ->
+                    let lines = r.StdOut.Split([| '\r'; '\n' |], StringSplitOptions.RemoveEmptyEntries)
+                    let okChecks = lines |> Array.filter (fun l -> l.StartsWith("PROC6:OK:", StringComparison.Ordinal))
+                    let failChecks = lines |> Array.filter (fun l -> l.StartsWith("PROC6:FAIL:", StringComparison.Ordinal))
+                    let minExpected = if hasDistinctFnDsaBases then 16 else 13
+                    record (failChecks.Length = 0 && okChecks.Length >= minExpected) "Isolated two-process Increment 6 test suite" $"ok={okChecks.Length}, fail={failChecks.Length}"
+                    if failChecks.Length = 0 then
+                        notes.Add($"Isolated Increment 6 test suite: {okChecks.Length}/{okChecks.Length} checks passed (distinct OS PID, out-of-band pinned worker pubkey, 6->42, arbitrary 17/-5/SIMD, wire tamper, replay, stale epoch, wrong keyset, wrong worker key, tampered signed reply, secret-dependent c1 decryption-reaction oracle, distinct Client/Worker FN-DSA-512).")
+                | Ok r -> record false "Isolated two-process Increment 6 test suite" $"exit={r.ExitCode} out={r.StdOut} err={r.StdErr}"
+                | Error e -> record false "Isolated two-process Increment 6 test suite" e
+
+                // 4. Verify hellofhe-worker --pipe strictly REFUSES missing --client-pub (exit 2, zero TOFU / zero all-zero forgeable key; B1)
+                //    AND cleanly shuts down (exit 0) on EOF when given a valid pinned client pubkey bundle!
+                match runProcess workerBin repoRoot [ "--pipe" ] 15000 (Some "") with
+                | Ok r when not r.TimedOut && r.ExitCode = 2 ->
+                    record true "Worker --pipe missing --client-pub fail-closed refusal (exit 2)" "exit=2"
+                | Ok r -> record false "Worker --pipe missing --client-pub fail-closed refusal (exit 2)" $"exit={r.ExitCode} err={r.StdErr}"
+                | Error e -> record false "Worker --pipe missing --client-pub fail-closed refusal (exit 2)" e
+
+                let pipeClientPub = Path.Combine(tempDir, "pipe-client.pub")
+                let pipeBundle = Array.zeroCreate<byte> (16 + 1952)
+                // Magic 0x46484550 ("FHEP"), mlLen = 1952, non-zero ML-DSA-65 pubkey bytes, hasFnDsa = 0, fnLen = 0
+                pipeBundle.[0] <- 0x50uy; pipeBundle.[1] <- 0x45uy; pipeBundle.[2] <- 0x48uy; pipeBundle.[3] <- 0x46uy
+                pipeBundle.[4] <- 0xA0uy; pipeBundle.[5] <- 0x07uy; pipeBundle.[6] <- 0x00uy; pipeBundle.[7] <- 0x00uy
+                for idx in 0 .. 1951 do pipeBundle.[8 + idx] <- byte ((idx * 37 + 11) &&& 255)
+                File.WriteAllBytes(pipeClientPub, pipeBundle)
+                match runProcess workerBin repoRoot [ "--pipe"; "--client-pub"; pipeClientPub ] 15000 (Some "") with
+                | Ok r when not r.TimedOut && r.ExitCode = 0 ->
+                    record true "Worker --pipe --client-pub clean EOF shutdown" "exit=0"
+                | Ok r -> record false "Worker --pipe --client-pub clean EOF shutdown" $"exit={r.ExitCode} err={r.StdErr}"
+                | Error e -> record false "Worker --pipe --client-pub clean EOF shutdown" e
+
+                // 5. Verify live headless TUI snapshot with user-supplied packed SIMD input ("6, 17, 42, 99")
+                match runProcess tuiBin repoRoot [ "--worker-bin"; workerBin; "--snapshot"; "6, 17, 42, 99" ] 60000 None with
+                | Ok r when not r.TimedOut && r.ExitCode = 0 ->
+                    let hasHeader = r.StdOut.Contains("HelloFHE Interactive TUI", StringComparison.Ordinal)
+                    let hasBareOut = r.StdOut.Contains("6 -> 42  |  17 -> 306  |  42 -> 1806  |  99 -> 9900", StringComparison.Ordinal)
+                    let hasZeroPt = r.StdOut.Contains("ZERO plaintext on wire", StringComparison.Ordinal)
+                    let hasPq = r.StdOut.Contains("PQ VERIFIED before decrypt", StringComparison.Ordinal)
+                    let hasNonId = r.StdOut.Contains("PASS (mask!=0)", StringComparison.Ordinal)
+                    record (hasHeader && hasBareOut && hasZeroPt && hasPq && hasNonId) "Interactive TUI live snapshot (6, 17, 42, 99)" $"hdr={hasHeader}, bare={hasBareOut}, zeroPt={hasZeroPt}, pq={hasPq}, nonId={hasNonId}"
+                    if hasHeader && hasBareOut then
+                        notes.Add("Interactive hellofhe-tui snapshot verified: live encrypted RNS limbs + zero-plaintext wire + bare decrypted outputs (6->42, 17->306, 42->1806, 99->9900).")
+                | Ok r -> record false "Interactive TUI live snapshot" $"exit={r.ExitCode} err={r.StdErr}"
+                | Error e -> record false "Interactive TUI live snapshot" e
+        finally
+            try Directory.Delete(tempDir, true) with _ -> ()
+
+        let statusTag = if failed = 0 then "PASS" else "FAIL"
+        Console.WriteLine($"[{statusTag}] HelloFHE Increment 6 (Two-Process BAREWire PQ Boundary + Interactive TUI): passed={passed}, failed={failed}")
+        for n in notes do
+            Console.WriteLine($"  - {n}")
+        if failed = 0 then 0 else 1
+
 [<EntryPoint>]
 let main (argv: string array) : int =
     let repoRoot = findRepoRoot ()
     let rebind = argv |> Array.exists (fun a -> a = "--rebind-dossier")
-    runSuite repoRoot rebind
+    let onlyProc6 = argv |> Array.exists (fun a -> a = "--fhe-process-boundary")
+    if onlyProc6 then
+        runProcessBoundarySuite repoRoot
+    else
+        let rc1 = runSuite repoRoot rebind
+        let rc2 = runProcessBoundarySuite repoRoot
+        if rc1 = 0 && rc2 = 0 then 0 else 1

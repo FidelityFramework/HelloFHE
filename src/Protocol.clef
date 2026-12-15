@@ -25,3 +25,100 @@ type EvaluationRequest<'Ciphertext> =
 type EvaluationReply<'Ciphertext> =
     { Invocation: int
       Output: 'Ciphertext }
+
+// =========================================================================
+// Increment 6: Versioned Bounded BAREWire Envelope Contracts (#6, FHE-ADL-03)
+// =========================================================================
+
+// Protocol / codec version & frame kinds
+let literal HELLO_FHE_WIRE_VERSION = 1
+let literal FRAME_CONTEXT_INIT = 1
+let literal FRAME_EVAL_REQUEST = 2
+let literal FRAME_EVAL_RESPONSE = 3
+
+// Pinned circuit / artifact IDs
+let literal CIRCUIT_QUADRATIC_X2_PLUS_X_V1 = 1001
+
+// Evaluation mode flags (public, outside ciphertext)
+let literal EVAL_MODE_SINGLE = 0
+let literal EVAL_MODE_PACKED_SIMD = 1
+
+// Pinned post-quantum envelope signature algorithms (FHE-ADL-03 Option c: dual support)
+let literal PQ_ALG_ML_DSA_65 = 1   // FIPS 204 ML-DSA-65 (pk=1952 B, sig=3309 B)
+let literal PQ_ALG_FN_DSA_512 = 2  // FIPS 206 IPD FN-DSA-512 (pk=897 B, sig=666 B)
+
+// Public outcome & error classes (zero secret/decryption-dependent feedback; FHE-ADL-S03)
+let literal OUTCOME_OK = 0
+let literal OUTCOME_ERR_BAD_VERSION = 1
+let literal OUTCOME_ERR_MALFORMED_FRAME = 2
+let literal OUTCOME_ERR_BAD_SIGNATURE = 3
+let literal OUTCOME_ERR_STALE_EPOCH = 4
+let literal OUTCOME_ERR_WRONG_KEYSET = 5
+let literal OUTCOME_ERR_WRONG_CIRCUIT = 6
+let literal OUTCOME_ERR_REPLAY = 7
+let literal OUTCOME_ERR_PAYLOAD_BUDGET = 8
+let literal OUTCOME_ERR_EVAL_FAILED = 9
+let literal OUTCOME_ERR_NO_CONTEXT = 10
+
+// Bounded wire frame limits:
+//   N=8192, Q_LIMBS=4:
+//     - ContextInit: pk0 (32768 ints) + pk1 (32768 ints) + rlk0 (131072 ints) + rlk1 (131072 ints)
+//                    = 327680 ints * 4 B = 1,310,720 B + header/pk/sig <= 1,500,000 B
+//     - EvalRequest/Response: c0 (32768 ints) + c1 (32768 ints) = 262,144 B + header/sig <= 300,000 B
+let literal MAX_CONTEXT_INIT_BYTES = 1572864
+let literal MAX_EVAL_FRAME_BYTES = 327680
+
+type ContextInitEnvelope = {
+    Version: int
+    SessionEpoch: int
+    KeySetId: int
+    ProfileId: int
+    DegreeN: int
+    CircuitId: int
+    ClientPqAlg: int
+    ClientPqPk: int array
+    Pk0Flat: int array
+    Pk1Flat: int array
+    Rlk0NttFlat: int array
+    Rlk1NttFlat: int array
+    Digest32: int array
+    Signature: int array
+}
+
+type EvalRequestEnvelope = {
+    Version: int
+    SessionEpoch: int
+    KeySetId: int
+    CircuitId: int
+    ProfileId: int
+    DegreeN: int
+    InvocationId: int
+    ActiveLaneCount: int
+    ModeFlags: int
+    C0Flat: int array
+    C1Flat: int array
+    RequestDigest32: int array
+    PqAlgId: int
+    Signature: int array
+}
+
+type EvalResponseEnvelope = {
+    Version: int
+    SessionEpoch: int
+    KeySetId: int
+    CircuitId: int
+    ProfileId: int
+    DegreeN: int
+    InvocationId: int
+    ActiveLaneCount: int
+    ModeFlags: int
+    OutcomeCode: int
+    EvalMicros: int
+    RequestDigest32: int array
+    OutC0Flat: int array
+    OutC1Flat: int array
+    ResponseDigest32: int array
+    PqAlgId: int
+    WorkerPqPk: int array
+    Signature: int array
+}

@@ -1,0 +1,906 @@
+///{ Pure-NTU Clef Bounded BAREWire Envelope Codec & Dual PQ Authentication (HelloFHE #6, FHE-ADL-03, FHE-ADL-S03).
+     Links ONLY Fidelity.Cryptography.{Core, Hash, Random, Fhe.Eval, Signature} — ZERO BFV secret key or decrypt capability!
+     Provides:
+       1. Deterministic little-endian BAREWire binary framing for ContextInit, EvalRequest, and EvalResponse.
+       2. Domain-separated SHAKE256-256 canonical request/response digesting.
+       3. Dual PQ envelope signing & verification (ML-DSA-65 FIPS 204 and FN-DSA-512 FIPS 206 IPD).
+       4. Bounded anti-replay invocation ledger & strict admission checking before evaluation or decryption.
+       5. Hex preview helpers for live TUI ciphertext/digest inspection.
+}///
+module HelloFHE.BareWireEnvelope
+
+open Fidelity.Cryptography.Core.Contracts
+open Fidelity.Cryptography.Core.Octets
+open Fidelity.Cryptography.Hash.Shake
+open Fidelity.Cryptography.Random.Drbg
+open Fidelity.Cryptography.Fhe.BfvRing
+open Fidelity.Cryptography.Fhe.BfvNttRnsEval
+open Fidelity.Cryptography.Signature.VerifyContracts
+open Fidelity.Cryptography.Signature.SignContracts
+open Fidelity.Cryptography.Signature.MlDsa
+open Fidelity.Cryptography.Signature.FnDsaVerify
+open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open HelloFHE.Protocol
+
+// =========================================================================
+// Low-level LE integer encoding & bounded reader/writer
+// =========================================================================
+
+let writeU32Le (buf: int array) (off: int) (v: int) : int =
+    buf.[off] <- v &&& 255
+    buf.[off + 1] <- (v >>> 8) &&& 255
+    buf.[off + 2] <- (v >>> 16) &&& 255
+    buf.[off + 3] <- (v >>> 24) &&& 255
+    off + 4
+
+let readU32Le (buf: int array) (off: int) : int =
+    let b0 = buf.[off] &&& 255
+    let b1 = buf.[off + 1] &&& 255
+    let b2 = buf.[off + 2] &&& 255
+    let b3 = buf.[off + 3] &&& 255
+    b0 ||| (b1 <<< 8) ||| (b2 <<< 16) ||| (b3 <<< 24)
+
+let writeBytes (dst: int array) (off: int) (src: int array) (len: int) : int =
+    let mutable i = 0
+    while i < len do
+        dst.[off + i] <- src.[i] &&& 255
+        i <- i + 1
+    off + len
+
+let writeRoU32Array (dst: int array) (off: int) (src: ReadOnlyView<int>) (count: int) : int =
+    let mutable p = off
+    let mutable i = 0
+    while i < count do
+        p <- writeU32Le dst p src.[i]
+        i <- i + 1
+    p
+
+let writeU32Array (dst: int array) (off: int) (src: int array) (count: int) : int =
+    let mutable p = off
+    let mutable i = 0
+    while i < count do
+        p <- writeU32Le dst p src.[i]
+        i <- i + 1
+    p
+
+let readU32Array (src: int array) (off: int) (count: int) : int array =
+    let dst : int array = Array.zeroCreate count
+    let mutable p = off
+    let mutable i = 0
+    while i < count do
+        dst.[i] <- readU32Le src p
+        p <- p + 4
+        i <- i + 1
+    dst
+
+let readByteSlice (src: int array) (off: int) (len: int) : int array =
+    let dst : int array = Array.zeroCreate len
+    let mutable i = 0
+    while i < len do
+        dst.[i] <- src.[off + i] &&& 255
+        i <- i + 1
+    dst
+
+let bytesEqualExact (a: int array) (b: int array) : bool =
+    if a.Length <> b.Length then false
+    else
+        let mutable diff = 0
+        let mutable i = 0
+        while i < a.Length do
+            diff <- diff ||| ((a.[i] &&& 255) ^^^ (b.[i] &&& 255))
+            i <- i + 1
+        diff = 0
+
+let hexNibbleChar (n: int) : int =
+    let v = n &&& 15
+    if v < 10 then 48 + v else 87 + v
+
+let bytesToHexPrefix (bs: int array) (maxBytes: int) : string =
+    let n = if bs.Length < maxBytes then bs.Length else maxBytes
+    let out : int array = Array.zeroCreate (n * 2)
+    let mutable i = 0
+    while i < n do
+        let b = bs.[i] &&& 255
+        out.[i * 2] <- hexNibbleChar (b >>> 4)
+        out.[i * 2 + 1] <- hexNibbleChar (b &&& 15)
+        i <- i + 1
+    String.fromBytes out
+
+let u32ToHex8 (v: int) : string =
+    let out : int array = Array.zeroCreate 8
+    out.[0] <- hexNibbleChar (v >>> 28)
+    out.[1] <- hexNibbleChar (v >>> 24)
+    out.[2] <- hexNibbleChar (v >>> 20)
+    out.[3] <- hexNibbleChar (v >>> 16)
+    out.[4] <- hexNibbleChar (v >>> 12)
+    out.[5] <- hexNibbleChar (v >>> 8)
+    out.[6] <- hexNibbleChar (v >>> 4)
+    out.[7] <- hexNibbleChar v
+    String.fromBytes out
+
+let outcomeName (code: int) : string =
+    if code = OUTCOME_OK then "OK"
+    elif code = OUTCOME_ERR_BAD_VERSION then "ERR_BAD_VERSION"
+    elif code = OUTCOME_ERR_MALFORMED_FRAME then "ERR_MALFORMED_FRAME"
+    elif code = OUTCOME_ERR_BAD_SIGNATURE then "ERR_BAD_SIGNATURE"
+    elif code = OUTCOME_ERR_STALE_EPOCH then "ERR_STALE_EPOCH"
+    elif code = OUTCOME_ERR_WRONG_KEYSET then "ERR_WRONG_KEYSET"
+    elif code = OUTCOME_ERR_WRONG_CIRCUIT then "ERR_WRONG_CIRCUIT"
+    elif code = OUTCOME_ERR_REPLAY then "ERR_REPLAY"
+    elif code = OUTCOME_ERR_PAYLOAD_BUDGET then "ERR_PAYLOAD_BUDGET"
+    elif code = OUTCOME_ERR_EVAL_FAILED then "ERR_EVAL_FAILED"
+    elif code = OUTCOME_ERR_NO_CONTEXT then "ERR_NO_CONTEXT"
+    else "ERR_UNKNOWN"
+
+let pqAlgName (algId: int) : string =
+    if algId = PQ_ALG_ML_DSA_65 then "ML-DSA-65 (FIPS 204)"
+    elif algId = PQ_ALG_FN_DSA_512 then "FN-DSA-512 (FIPS 206)"
+    else "UNKNOWN"
+
+let pqExpectedPkLen (algId: int) : int =
+    if algId = PQ_ALG_ML_DSA_65 then 1952
+    elif algId = PQ_ALG_FN_DSA_512 then 897
+    else -1
+
+let pqExpectedSigLen (algId: int) : int =
+    if algId = PQ_ALG_ML_DSA_65 then 3309
+    elif algId = PQ_ALG_FN_DSA_512 then 666
+    else -1
+
+let rnsProfileFromDegree (degreeN: int) : Result<BfvRnsProfile, int> =
+    if degreeN = 8192 then Ok (BfvNttRnsEval.bfvRnsProfile8192 ())
+    elif degreeN = 256 then Ok (BfvNttRnsEval.bfvRnsProfile256 ())
+    elif degreeN = 64 then Ok (BfvNttRnsEval.bfvRnsProfile64 ())
+    else Error OUTCOME_ERR_MALFORMED_FRAME
+
+// =========================================================================
+// Dual PQ Envelope Sign / Verify (FHE-ADL-03 Option c)
+// =========================================================================
+
+type PqIdentity = {
+    AlgId: int
+    MlDsaPk: int array
+    MlDsaSk: int array
+    HasFnDsa: bool
+    FnDsaPk: int array
+    FnDsaKeyOpt: option<FnDsaExpandedKey>
+}
+
+let createMlDsa65Identity (seed32: int array) : Result<PqIdentity, string> =
+    let pk : int array = Array.zeroCreate 1952
+    let sk : int array = Array.zeroCreate 4032
+    match MlDsa.keygenInternal MlDsa65Param (View.asReadOnly (View.ofArray seed32)) (View.ofArray pk) (View.ofArray sk) with
+    | Error _ -> Error "ML-DSA-65 keygen failed"
+    | Ok () ->
+        Ok {
+            AlgId = PQ_ALG_ML_DSA_65
+            MlDsaPk = pk
+            MlDsaSk = sk
+            HasFnDsa = false
+            FnDsaPk = Array.zeroCreate 0
+            FnDsaKeyOpt = None
+        }
+
+let attachFnDsa512Identity (id: PqIdentity) (ek: FnDsaExpandedKey) : Result<PqIdentity, string> =
+    let pk : int array = Array.zeroCreate 897
+    match FnDsaFixedPoint.exportPublicKeyInto ek FnDsaIpdV1 (View.ofArray pk) with
+    | Error _ -> Error "FN-DSA-512 public key export failed"
+    | Ok () ->
+        Ok {
+            id with
+                HasFnDsa = true
+                FnDsaPk = pk
+                FnDsaKeyOpt = Some ek
+        }
+
+let zeroizePqIdentity (id: PqIdentity) : unit =
+    Octets.zeroize (View.ofArray id.MlDsaSk)
+    match id.FnDsaKeyOpt with
+    | Some ek -> FnDsaFixedPoint.zeroizeExpandedKey ek
+    | None -> ()
+
+let pqActivePk (id: PqIdentity) (algId: int) : Result<int array, int> =
+    if algId = PQ_ALG_ML_DSA_65 then Ok id.MlDsaPk
+    elif algId = PQ_ALG_FN_DSA_512 && id.HasFnDsa then Ok id.FnDsaPk
+    else Error OUTCOME_ERR_BAD_SIGNATURE
+
+let domainCtxBytes () : int array =
+    String.toBytes "HelloFHE.BAREWire.v1"
+
+let signDigestWithIdentity (id: PqIdentity) (algId: int) (digest32: int array) (rndSeed48: int array) : Result<int array, int> =
+    let ctx = domainCtxBytes ()
+    if algId = PQ_ALG_ML_DSA_65 then
+        let rnd32 = readByteSlice rndSeed48 0 32
+        let sigOut : int array = Array.zeroCreate 3309
+        let res =
+            MlDsa.signPureInternal
+                MlDsa65Param
+                (View.asReadOnly (View.ofArray id.MlDsaSk))
+                (View.asReadOnly (View.ofArray digest32))
+                (View.asReadOnly (View.ofArray ctx))
+                (View.asReadOnly (View.ofArray rnd32))
+                (View.ofArray sigOut)
+        Octets.zeroize (View.ofArray rnd32)
+        match res with
+        | Ok () -> Ok sigOut
+        | Error _ -> Error OUTCOME_ERR_BAD_SIGNATURE
+    elif algId = PQ_ALG_FN_DSA_512 then
+        match id.FnDsaKeyOpt with
+        | None -> Error OUTCOME_ERR_BAD_SIGNATURE
+        | Some ek ->
+            let pers = String.toBytes "HelloFHE.FnDsa512.Envelope.v1"
+            let nonce16 = readByteSlice rndSeed48 32 16
+            let ent32 = readByteSlice rndSeed48 0 32
+            let drbgRes =
+                Drbg.ctrDrbgInstantiate
+                    true
+                    (View.asReadOnly (View.ofArray ent32))
+                    (View.asReadOnly (View.ofArray nonce16))
+                    (View.asReadOnly (View.ofArray pers))
+                    1024
+                    1024
+            Octets.zeroize (View.ofArray ent32)
+            Octets.zeroize (View.ofArray nonce16)
+            match drbgRes with
+            | Error _ -> Error OUTCOME_ERR_BAD_SIGNATURE
+            | Ok drbg ->
+                let sc = FnDsaFixedPoint.createSignScratch FnDsa512Param
+                let sigOut : int array = Array.zeroCreate 666
+                let res =
+                    FnDsaFixedPoint.signWithDrbgInto
+                        ek
+                        FnDsaIpdV1
+                        drbg
+                        (View.asReadOnly (View.ofArray digest32))
+                        (View.asReadOnly (View.ofArray ctx))
+                        sc
+                        (View.ofArray sigOut)
+                FnDsaFixedPoint.zeroizeSignScratch sc
+                Drbg.ctrDrbgZeroize drbg
+                match res with
+                | Ok () -> Ok sigOut
+                | Error _ -> Error OUTCOME_ERR_BAD_SIGNATURE
+    else
+        Error OUTCOME_ERR_BAD_SIGNATURE
+
+let verifyDigestSignature (algId: int) (pk: int array) (digest32: int array) (sigBytes: int array) : bool =
+    let ctx = domainCtxBytes ()
+    if algId = PQ_ALG_ML_DSA_65 then
+        if pk.Length <> 1952 || sigBytes.Length <> 3309 then false
+        else
+            match MlDsa.verifyPure
+                    MlDsa65Param
+                    (View.asReadOnly (View.ofArray pk))
+                    (View.asReadOnly (View.ofArray digest32))
+                    (View.asReadOnly (View.ofArray ctx))
+                    (View.asReadOnly (View.ofArray sigBytes)) with
+            | SignatureValid -> true
+            | _ -> false
+    elif algId = PQ_ALG_FN_DSA_512 then
+        if pk.Length <> 897 || sigBytes.Length <> 666 then false
+        else
+            match FnDsaVerify.verify
+                    FnDsa512Param
+                    FnDsaIpdV1
+                    (View.asReadOnly (View.ofArray pk))
+                    (View.asReadOnly (View.ofArray digest32))
+                    (View.asReadOnly (View.ofArray ctx))
+                    (View.asReadOnly (View.ofArray sigBytes)) with
+            | SignatureValid -> true
+            | _ -> false
+    else
+        false
+
+// =========================================================================
+// Canonical Digest Helpers (SHAKE256-256 over framed bytes before signature)
+// =========================================================================
+
+let shake256Digest32 (tag: string) (data: int array) (len: int) : int array =
+    let tagBytes = String.toBytes tag
+    let xof = Shake.openShake256 ()
+    let _ = Shake.absorbXof xof (View.asReadOnly (View.ofArray tagBytes))
+    let _ = Shake.absorbXof xof (View.asReadOnly (View.slice 0 (len - 1) (View.ofArray data)))
+    let out32 : int array = Array.zeroCreate 32
+    let _ = Shake.squeezeXofInto xof (View.ofArray out32)
+    Shake.closeXof xof
+    out32
+
+// Out-of-band Peer Public Key Bundle (prevents TOFU on BOTH Client and Worker; FHE-ADL-03, B1 & B3):
+//   [u32 magic=0x46484550 ("FHEP")][u32 mlDsaPkLen][mlDsaPk][u32 hasFnDsa][u32 fnDsaPkLen][fnDsaPk]
+let literal PEER_PUBKEY_MAGIC = 0x46484550
+
+type PeerPubKeyBundle = {
+    MlDsaPk: int array
+    HasFnDsa: bool
+    FnDsaPk: int array
+}
+
+let encodePeerPubKeyBundle (peerId: PqIdentity) : int array =
+    let fnLen = if peerId.HasFnDsa then peerId.FnDsaPk.Length else 0
+    let total = 16 + peerId.MlDsaPk.Length + fnLen
+    let buf : int array = Array.zeroCreate total
+    let mutable p = 0
+    p <- writeU32Le buf p PEER_PUBKEY_MAGIC
+    p <- writeU32Le buf p peerId.MlDsaPk.Length
+    p <- writeBytes buf p peerId.MlDsaPk peerId.MlDsaPk.Length
+    p <- writeU32Le buf p (if peerId.HasFnDsa then 1 else 0)
+    p <- writeU32Le buf p fnLen
+    if fnLen > 0 then
+        let _ = writeBytes buf p peerId.FnDsaPk fnLen
+        ()
+    buf
+
+let decodePeerPubKeyBundle (buf: int array) (len: int) : Result<PeerPubKeyBundle, string> =
+    if len < 16 + 1952 || len > buf.Length then Error "peer pubkey bundle truncated"
+    elif readU32Le buf 0 <> PEER_PUBKEY_MAGIC then Error "peer pubkey magic mismatch"
+    else
+        let mlLen = readU32Le buf 4
+        if mlLen <> 1952 || 16 + mlLen > len then Error "peer ML-DSA-65 pubkey length invalid"
+        else
+            let mlPk = readByteSlice buf 8 mlLen
+            let hasFn = readU32Le buf (8 + mlLen)
+            let fnLen = readU32Le buf (12 + mlLen)
+            if hasFn = 0 && fnLen = 0 && 16 + mlLen = len then
+                Ok { MlDsaPk = mlPk; HasFnDsa = false; FnDsaPk = Array.zeroCreate 0 }
+            elif hasFn = 1 && fnLen = 897 && 16 + mlLen + fnLen = len then
+                Ok { MlDsaPk = mlPk; HasFnDsa = true; FnDsaPk = readByteSlice buf (16 + mlLen) fnLen }
+            else
+                Error "peer FN-DSA-512 pubkey bundle invalid"
+
+let pinnedPeerPkForAlg (bundle: PeerPubKeyBundle) (algId: int) : Result<int array, int> =
+    if algId = PQ_ALG_ML_DSA_65 then Ok bundle.MlDsaPk
+    elif algId = PQ_ALG_FN_DSA_512 && bundle.HasFnDsa then Ok bundle.FnDsaPk
+    else Error OUTCOME_ERR_BAD_SIGNATURE
+
+// =========================================================================
+// Frame 1: ContextInit (Client -> Worker) — Verified against out-of-band pinned Client key (ZERO TOFU!)
+// =========================================================================
+// Layout (all u32 LE):
+//   [0]  frameKind (=1)
+//   [4]  version (=1)
+//   [8]  sessionEpoch
+//   [12] keySetId
+//   [16] profileId
+//   [20] degreeN
+//   [24] circuitId
+//   [28] clientPqAlg
+//   [32] clientPqPkLen
+//   [36] pk0Count (= 4*N)
+//   [40] pk1Count (= 4*N)
+//   [44] rlk0Count (= 16*N)
+//   [48] rlk1Count (= 16*N)
+//   [52..] clientPqPk || pk0Flat || pk1Flat || rlk0NttFlat || rlk1NttFlat
+//   [bodyEnd..] digest32 (32 B) || sigLen (4 B) || signature (sigLen B)
+// =========================================================================
+
+let encodeContextInitFrame
+    (epoch: int)
+    (circuitId: int)
+    (ctx: BfvRnsPublicContext)
+    (clientId: PqIdentity)
+    (algId: int)
+    (rndSeed48: int array) : Result<int array, int> =
+    match pqActivePk clientId algId with
+    | Error e -> Error e
+    | Ok pk ->
+        let prof = BfvNttRnsEval.rnsContextProfile ctx
+        let n = prof.DegreeN
+        let pk0 = BfvNttRnsEval.rnsContextPk0Flat ctx
+        let pk1 = BfvNttRnsEval.rnsContextPk1Flat ctx
+        let rlk0 = BfvNttRnsEval.rnsContextRlk0NttFlat ctx
+        let rlk1 = BfvNttRnsEval.rnsContextRlk1NttFlat ctx
+        let pk0Len = View.length pk0
+        let pk1Len = View.length pk1
+        let rlk0Len = View.length rlk0
+        let rlk1Len = View.length rlk1
+        let sigLen = pqExpectedSigLen algId
+        if sigLen <= 0 then Error OUTCOME_ERR_BAD_SIGNATURE
+        else
+            let bodyLen = 52 + pk.Length + (pk0Len + pk1Len + rlk0Len + rlk1Len) * 4
+            let totalLen = bodyLen + 32 + 4 + sigLen
+            if totalLen > MAX_CONTEXT_INIT_BYTES then Error OUTCOME_ERR_PAYLOAD_BUDGET
+            else
+                let buf : int array = Array.zeroCreate totalLen
+                let mutable p = 0
+                p <- writeU32Le buf p FRAME_CONTEXT_INIT
+                p <- writeU32Le buf p HELLO_FHE_WIRE_VERSION
+                p <- writeU32Le buf p epoch
+                p <- writeU32Le buf p (BfvNttRnsEval.rnsContextKeySetId ctx)
+                p <- writeU32Le buf p prof.ProfileId
+                p <- writeU32Le buf p n
+                p <- writeU32Le buf p circuitId
+                p <- writeU32Le buf p algId
+                p <- writeU32Le buf p pk.Length
+                p <- writeU32Le buf p pk0Len
+                p <- writeU32Le buf p pk1Len
+                p <- writeU32Le buf p rlk0Len
+                p <- writeU32Le buf p rlk1Len
+                p <- writeBytes buf p pk pk.Length
+                p <- writeRoU32Array buf p pk0 pk0Len
+                p <- writeRoU32Array buf p pk1 pk1Len
+                p <- writeRoU32Array buf p rlk0 rlk0Len
+                p <- writeRoU32Array buf p rlk1 rlk1Len
+                let digest32 = shake256Digest32 "HelloFHE.ContextInit.v1" buf bodyLen
+                match signDigestWithIdentity clientId algId digest32 rndSeed48 with
+                | Error e -> Error e
+                | Ok sigBytes ->
+                    p <- writeBytes buf p digest32 32
+                    p <- writeU32Le buf p sigBytes.Length
+                    let _ = writeBytes buf p sigBytes sigBytes.Length
+                    Ok buf
+
+let decodeAndVerifyContextInitFrame
+    (buf: int array)
+    (len: int)
+    (pinnedClientKeys: PeerPubKeyBundle) : Result<ContextInitEnvelope, int> =
+    if len < 52 + 36 || len > MAX_CONTEXT_INIT_BYTES || len > buf.Length then
+        Error OUTCOME_ERR_MALFORMED_FRAME
+    else
+        let kind = readU32Le buf 0
+        let ver = readU32Le buf 4
+        if kind <> FRAME_CONTEXT_INIT then Error OUTCOME_ERR_MALFORMED_FRAME
+        elif ver <> HELLO_FHE_WIRE_VERSION then Error OUTCOME_ERR_BAD_VERSION
+        else
+            let epoch = readU32Le buf 8
+            let keySetId = readU32Le buf 12
+            let profileId = readU32Le buf 16
+            let degreeN = readU32Le buf 20
+            let circuitId = readU32Le buf 24
+            let algId = readU32Le buf 28
+            let pkLen = readU32Le buf 32
+            let pk0Cnt = readU32Le buf 36
+            let pk1Cnt = readU32Le buf 40
+            let rlk0Cnt = readU32Le buf 44
+            let rlk1Cnt = readU32Le buf 48
+            let expPk = pqExpectedPkLen algId
+            let expSig = pqExpectedSigLen algId
+            let profOk =
+                match rnsProfileFromDegree degreeN with
+                | Ok p -> p.ProfileId = profileId
+                | Error _ -> false
+            if epoch <= 0 || keySetId <= 0 || expPk <= 0 || pkLen <> expPk || not profOk then
+                Error OUTCOME_ERR_MALFORMED_FRAME
+            elif circuitId <> CIRCUIT_QUADRATIC_X2_PLUS_X_V1 then
+                Error OUTCOME_ERR_WRONG_CIRCUIT
+            elif pk0Cnt <> 4 * degreeN || pk1Cnt <> 4 * degreeN || rlk0Cnt <> 16 * degreeN || rlk1Cnt <> 16 * degreeN then
+                Error OUTCOME_ERR_MALFORMED_FRAME
+            else
+                let bodyLen = 52 + pkLen + (pk0Cnt + pk1Cnt + rlk0Cnt + rlk1Cnt) * 4
+                let expectedTotal = bodyLen + 32 + 4 + expSig
+                if expectedTotal <> len then
+                    Error OUTCOME_ERR_MALFORMED_FRAME
+                else
+                    let sigLen = readU32Le buf (bodyLen + 32)
+                    if sigLen <> expSig then Error OUTCOME_ERR_MALFORMED_FRAME
+                    else
+                        let wireDigest = readByteSlice buf bodyLen 32
+                        let calcDigest = shake256Digest32 "HelloFHE.ContextInit.v1" buf bodyLen
+                        if not (bytesEqualExact wireDigest calcDigest) then
+                            Error OUTCOME_ERR_BAD_SIGNATURE
+                        else
+                            match pinnedPeerPkForAlg pinnedClientKeys algId with
+                            | Error e -> Error e
+                            | Ok pinnedClientPk ->
+                                let clientPk = readByteSlice buf 52 pkLen
+                                let sigBytes = readByteSlice buf (bodyLen + 36) sigLen
+                                // Enforce out-of-band pinned client key (ZERO TOFU, prevents mid-session takeover; B3!)
+                                if not (bytesEqualExact clientPk pinnedClientPk) || not (verifyDigestSignature algId pinnedClientPk calcDigest sigBytes) then
+                                    Error OUTCOME_ERR_BAD_SIGNATURE
+                                else
+                                    let mutable p = 52 + pkLen
+                                    let pk0 = readU32Array buf p pk0Cnt; p <- p + pk0Cnt * 4
+                                    let pk1 = readU32Array buf p pk1Cnt; p <- p + pk1Cnt * 4
+                                    let rlk0 = readU32Array buf p rlk0Cnt; p <- p + rlk0Cnt * 4
+                                    let rlk1 = readU32Array buf p rlk1Cnt
+                                    Ok {
+                                        Version = ver
+                                        SessionEpoch = epoch
+                                        KeySetId = keySetId
+                                        ProfileId = profileId
+                                        DegreeN = degreeN
+                                        CircuitId = circuitId
+                                        ClientPqAlg = algId
+                                        ClientPqPk = clientPk
+                                        Pk0Flat = pk0
+                                        Pk1Flat = pk1
+                                        Rlk0NttFlat = rlk0
+                                        Rlk1NttFlat = rlk1
+                                        Digest32 = calcDigest
+                                        Signature = sigBytes
+                                    }
+
+// =========================================================================
+// Frame 2: EvalRequest (Client -> Worker)
+// Layout (all u32 LE):
+//   [0]  frameKind (=2)
+//   [4]  version (=1)
+//   [8]  sessionEpoch
+//   [12] keySetId
+//   [16] circuitId
+//   [20] profileId
+//   [24] degreeN
+//   [28] invocationId
+//   [32] activeLaneCount
+//   [36] modeFlags
+//   [40] pqAlgId
+//   [44] payloadByteLen (= (c0Count + c1Count) * 4)
+//   [48..] c0Flat || c1Flat
+//   [bodyEnd..] requestDigest32 (32 B) || sigLen (4 B) || signature (sigLen B)
+// =========================================================================
+
+let encodeEvalRequestFrame
+    (epoch: int)
+    (circuitId: int)
+    (invocationId: int)
+    (activeLaneCount: int)
+    (modeFlags: int)
+    (ct2: BfvRnsCiphertext2)
+    (clientId: PqIdentity)
+    (algId: int)
+    (rndSeed48: int array) : Result<(int array * int array * int array), int> =
+    let sigLen = pqExpectedSigLen algId
+    if sigLen <= 0 then Error OUTCOME_ERR_BAD_SIGNATURE
+    else
+        let n = BfvNttRnsEval.rnsCt2DegreeN ct2
+        let c0 = BfvNttRnsEval.rnsCt2C0Flat ct2
+        let c1 = BfvNttRnsEval.rnsCt2C1Flat ct2
+        let c0Len = View.length c0
+        let c1Len = View.length c1
+        let payloadBytes = (c0Len + c1Len) * 4
+        let bodyLen = 48 + payloadBytes
+        let totalLen = bodyLen + 32 + 4 + sigLen
+        if totalLen > MAX_EVAL_FRAME_BYTES then Error OUTCOME_ERR_PAYLOAD_BUDGET
+        else
+            let buf : int array = Array.zeroCreate totalLen
+            let mutable p = 0
+            p <- writeU32Le buf p FRAME_EVAL_REQUEST
+            p <- writeU32Le buf p HELLO_FHE_WIRE_VERSION
+            p <- writeU32Le buf p epoch
+            p <- writeU32Le buf p (BfvNttRnsEval.rnsCt2KeySetId ct2)
+            p <- writeU32Le buf p circuitId
+            p <- writeU32Le buf p (BfvNttRnsEval.rnsCt2ProfileId ct2)
+            p <- writeU32Le buf p n
+            p <- writeU32Le buf p invocationId
+            p <- writeU32Le buf p activeLaneCount
+            p <- writeU32Le buf p modeFlags
+            p <- writeU32Le buf p algId
+            p <- writeU32Le buf p payloadBytes
+            p <- writeRoU32Array buf p c0 c0Len
+            p <- writeRoU32Array buf p c1 c1Len
+            let reqDigest32 = shake256Digest32 "HelloFHE.EvalRequest.v1" buf bodyLen
+            match signDigestWithIdentity clientId algId reqDigest32 rndSeed48 with
+            | Error e -> Error e
+            | Ok sigBytes ->
+                p <- writeBytes buf p reqDigest32 32
+                p <- writeU32Le buf p sigBytes.Length
+                let _ = writeBytes buf p sigBytes sigBytes.Length
+                Ok (buf, reqDigest32, sigBytes)
+
+let decodeAndVerifyEvalRequestFrame
+    (buf: int array)
+    (len: int)
+    (expectedEpoch: int)
+    (expectedKeySetId: int)
+    (expectedDegreeN: int)
+    (expectedClientAlg: int)
+    (expectedClientPk: int array) : Result<EvalRequestEnvelope, int> =
+    if len < 48 + 36 || len > MAX_EVAL_FRAME_BYTES || len > buf.Length then
+        Error OUTCOME_ERR_MALFORMED_FRAME
+    else
+        let kind = readU32Le buf 0
+        let ver = readU32Le buf 4
+        if kind <> FRAME_EVAL_REQUEST then Error OUTCOME_ERR_MALFORMED_FRAME
+        elif ver <> HELLO_FHE_WIRE_VERSION then Error OUTCOME_ERR_BAD_VERSION
+        else
+            let epoch = readU32Le buf 8
+            let keySetId = readU32Le buf 12
+            let circuitId = readU32Le buf 16
+            let profileId = readU32Le buf 20
+            let degreeN = readU32Le buf 24
+            let invId = readU32Le buf 28
+            let lanes = readU32Le buf 32
+            let modeFlags = readU32Le buf 36
+            let algId = readU32Le buf 40
+            let payloadBytes = readU32Le buf 44
+            let expSig = pqExpectedSigLen algId
+            let profOk =
+                match rnsProfileFromDegree degreeN with
+                | Ok p -> p.ProfileId = profileId
+                | Error _ -> false
+            let modeOk =
+                (modeFlags = EVAL_MODE_SINGLE && lanes = 1)
+                || (modeFlags = EVAL_MODE_PACKED_SIMD && lanes >= 1 && lanes <= degreeN)
+            if expSig <= 0 || algId <> expectedClientAlg then Error OUTCOME_ERR_BAD_SIGNATURE
+            elif payloadBytes < 0 || payloadBytes > MAX_EVAL_FRAME_BYTES - 48 - 36 - expSig then Error OUTCOME_ERR_PAYLOAD_BUDGET
+            else
+                let bodyLen = 48 + payloadBytes
+                if bodyLen + 32 + 4 + expSig <> len then Error OUTCOME_ERR_MALFORMED_FRAME
+                else
+                    let sigLen = readU32Le buf (bodyLen + 32)
+                    if sigLen <> expSig then Error OUTCOME_ERR_MALFORMED_FRAME
+                    else
+                        // Verify digest AND PQ signature FIRST before disclosing any epoch/keySetId state!
+                        let wireDigest = readByteSlice buf bodyLen 32
+                        let calcDigest = shake256Digest32 "HelloFHE.EvalRequest.v1" buf bodyLen
+                        if not (bytesEqualExact wireDigest calcDigest) then
+                            Error OUTCOME_ERR_BAD_SIGNATURE
+                        else
+                            let sigBytes = readByteSlice buf (bodyLen + 36) sigLen
+                            if not (verifyDigestSignature algId expectedClientPk calcDigest sigBytes) then
+                                Error OUTCOME_ERR_BAD_SIGNATURE
+                            elif epoch <> expectedEpoch then Error OUTCOME_ERR_STALE_EPOCH
+                            elif keySetId <> expectedKeySetId then Error OUTCOME_ERR_WRONG_KEYSET
+                            elif circuitId <> CIRCUIT_QUADRATIC_X2_PLUS_X_V1 then Error OUTCOME_ERR_WRONG_CIRCUIT
+                            elif degreeN <> expectedDegreeN || not profOk || not modeOk then Error OUTCOME_ERR_MALFORMED_FRAME
+                            elif payloadBytes <> 8 * degreeN * 4 then Error OUTCOME_ERR_PAYLOAD_BUDGET
+                            else
+                                let ctLimbs = 4 * degreeN
+                                let c0 = readU32Array buf 48 ctLimbs
+                                let c1 = readU32Array buf (48 + ctLimbs * 4) ctLimbs
+                                Ok {
+                                    Version = ver
+                                    SessionEpoch = epoch
+                                    KeySetId = keySetId
+                                    CircuitId = circuitId
+                                    ProfileId = profileId
+                                    DegreeN = degreeN
+                                    InvocationId = invId
+                                    ActiveLaneCount = lanes
+                                    ModeFlags = modeFlags
+                                    C0Flat = c0
+                                    C1Flat = c1
+                                    RequestDigest32 = calcDigest
+                                    PqAlgId = algId
+                                    Signature = sigBytes
+                                }
+
+// =========================================================================
+// Frame 3: EvalResponse (Worker -> Client)
+// Layout (all u32 LE):
+//   [0]  frameKind (=3)
+//   [4]  version (=1)
+//   [8]  sessionEpoch
+//   [12] keySetId
+//   [16] circuitId
+//   [20] profileId
+//   [24] degreeN
+//   [28] invocationId
+//   [32] activeLaneCount
+//   [36] modeFlags
+//   [40] outcomeCode
+//   [44] evalMicros
+//   [48] pqAlgId
+//   [52] workerPkLen
+//   [56] payloadByteLen (0 on error, 8*N*4 on OK)
+//   [60..91] requestDigest32 (32 B)
+//   [92..] workerPk || outC0Flat || outC1Flat
+//   [bodyEnd..] responseDigest32 (32 B) || sigLen (4 B) || signature (sigLen B)
+// =========================================================================
+
+let encodeEvalResponseFrame
+    (epoch: int)
+    (keySetId: int)
+    (circuitId: int)
+    (profileId: int)
+    (degreeN: int)
+    (invocationId: int)
+    (activeLaneCount: int)
+    (modeFlags: int)
+    (outcomeCode: int)
+    (evalMicros: int)
+    (reqDigest32: int array)
+    (ctOpt: option<BfvRnsCiphertext2>)
+    (workerId: PqIdentity)
+    (algId: int)
+    (rndSeed48: int array) : Result<int array, int> =
+    match pqActivePk workerId algId with
+    | Error e -> Error e
+    | Ok wpk ->
+        let sigLen = pqExpectedSigLen algId
+        if sigLen <= 0 then Error OUTCOME_ERR_BAD_SIGNATURE
+        else
+            let payloadBytes =
+                match ctOpt with
+                | None -> 0
+                | Some ct -> (View.length (BfvNttRnsEval.rnsCt2C0Flat ct) + View.length (BfvNttRnsEval.rnsCt2C1Flat ct)) * 4
+            let bodyLen = 92 + wpk.Length + payloadBytes
+            let totalLen = bodyLen + 32 + 4 + sigLen
+            if totalLen > MAX_EVAL_FRAME_BYTES then Error OUTCOME_ERR_PAYLOAD_BUDGET
+            else
+                let buf : int array = Array.zeroCreate totalLen
+                let mutable p = 0
+                p <- writeU32Le buf p FRAME_EVAL_RESPONSE
+                p <- writeU32Le buf p HELLO_FHE_WIRE_VERSION
+                p <- writeU32Le buf p epoch
+                p <- writeU32Le buf p keySetId
+                p <- writeU32Le buf p circuitId
+                p <- writeU32Le buf p profileId
+                p <- writeU32Le buf p degreeN
+                p <- writeU32Le buf p invocationId
+                p <- writeU32Le buf p activeLaneCount
+                p <- writeU32Le buf p modeFlags
+                p <- writeU32Le buf p outcomeCode
+                p <- writeU32Le buf p evalMicros
+                p <- writeU32Le buf p algId
+                p <- writeU32Le buf p wpk.Length
+                p <- writeU32Le buf p payloadBytes
+                p <- writeBytes buf p reqDigest32 32
+                p <- writeBytes buf p wpk wpk.Length
+                match ctOpt with
+                | None -> ()
+                | Some ct ->
+                    let c0 = BfvNttRnsEval.rnsCt2C0Flat ct
+                    let c1 = BfvNttRnsEval.rnsCt2C1Flat ct
+                    p <- writeRoU32Array buf p c0 (View.length c0)
+                    let _ = writeRoU32Array buf p c1 (View.length c1)
+                    ()
+                let respDigest32 = shake256Digest32 "HelloFHE.EvalResponse.v1" buf bodyLen
+                match signDigestWithIdentity workerId algId respDigest32 rndSeed48 with
+                | Error e -> Error e
+                | Ok sigBytes ->
+                    let mutable q = bodyLen
+                    q <- writeBytes buf q respDigest32 32
+                    q <- writeU32Le buf q sigBytes.Length
+                    let _ = writeBytes buf q sigBytes sigBytes.Length
+                    Ok buf
+
+// Client ALWAYS verifies worker's response against an out-of-band pinned Worker public key AND
+// pinned PQ algorithm BEFORE touching any decryption key (zero TOFU, zero silent downgrade; FHE-ADL-S03).
+let decodeAndVerifyEvalResponseFrame
+    (buf: int array)
+    (len: int)
+    (expectedEpoch: int)
+    (expectedKeySetId: int)
+    (expectedInvocationId: int)
+    (expectedReqDigest32: int array)
+    (expectedPqAlg: int)
+    (pinnedWorkerPk: int array) : Result<EvalResponseEnvelope, int> =
+    if len < 92 + 36 || len > MAX_EVAL_FRAME_BYTES || len > buf.Length then
+        Error OUTCOME_ERR_MALFORMED_FRAME
+    else
+        let kind = readU32Le buf 0
+        let ver = readU32Le buf 4
+        if kind <> FRAME_EVAL_RESPONSE then Error OUTCOME_ERR_MALFORMED_FRAME
+        elif ver <> HELLO_FHE_WIRE_VERSION then Error OUTCOME_ERR_BAD_VERSION
+        else
+            let epoch = readU32Le buf 8
+            let keySetId = readU32Le buf 12
+            let circuitId = readU32Le buf 16
+            let profileId = readU32Le buf 20
+            let degreeN = readU32Le buf 24
+            let invId = readU32Le buf 28
+            let lanes = readU32Le buf 32
+            let modeFlags = readU32Le buf 36
+            let outcome = readU32Le buf 40
+            let evalMicros = readU32Le buf 44
+            let algId = readU32Le buf 48
+            let wpkLen = readU32Le buf 52
+            let payloadBytes = readU32Le buf 56
+            let expPk = pqExpectedPkLen algId
+            let expSig = pqExpectedSigLen algId
+            if expPk <= 0 || expSig <= 0 || wpkLen <> expPk then
+                Error OUTCOME_ERR_MALFORMED_FRAME
+            elif algId <> expectedPqAlg then
+                Error OUTCOME_ERR_BAD_SIGNATURE
+            elif payloadBytes < 0 || payloadBytes > MAX_EVAL_FRAME_BYTES - 92 - wpkLen - 36 - expSig then
+                Error OUTCOME_ERR_PAYLOAD_BUDGET
+            else
+                let bodyLen = 92 + wpkLen + payloadBytes
+                if bodyLen + 32 + 4 + expSig <> len then Error OUTCOME_ERR_MALFORMED_FRAME
+                else
+                    let sigLen = readU32Le buf (bodyLen + 32)
+                    if sigLen <> expSig then Error OUTCOME_ERR_MALFORMED_FRAME
+                    else
+                        let wireDigest = readByteSlice buf bodyLen 32
+                        let calcDigest = shake256Digest32 "HelloFHE.EvalResponse.v1" buf bodyLen
+                        if not (bytesEqualExact wireDigest calcDigest) then
+                            Error OUTCOME_ERR_BAD_SIGNATURE
+                        else
+                            let wpk = readByteSlice buf 92 wpkLen
+                            let sigBytes = readByteSlice buf (bodyLen + 36) sigLen
+                            if not (bytesEqualExact wpk pinnedWorkerPk) || not (verifyDigestSignature algId pinnedWorkerPk calcDigest sigBytes) then
+                                Error OUTCOME_ERR_BAD_SIGNATURE
+                            else
+                                let reqDig = readByteSlice buf 60 32
+                                // Bind epoch, keySetId, circuitId, invocationId, and requestDigest on BOTH OK and error replies!
+                                if epoch <> expectedEpoch then Error OUTCOME_ERR_STALE_EPOCH
+                                elif keySetId <> expectedKeySetId then Error OUTCOME_ERR_WRONG_KEYSET
+                                elif circuitId <> CIRCUIT_QUADRATIC_X2_PLUS_X_V1 then Error OUTCOME_ERR_WRONG_CIRCUIT
+                                elif invId <> expectedInvocationId then Error OUTCOME_ERR_REPLAY
+                                elif not (bytesEqualExact reqDig expectedReqDigest32) then Error OUTCOME_ERR_BAD_SIGNATURE
+                                elif outcome = OUTCOME_OK then
+                                    if invId = 0 && payloadBytes <> 0 then Error OUTCOME_ERR_MALFORMED_FRAME
+                                    elif invId > 0 && payloadBytes <> 8 * degreeN * 4 then Error OUTCOME_ERR_MALFORMED_FRAME
+                                    else
+                                        let (outC0, outC1) =
+                                            if invId = 0 then (Array.zeroCreate 0, Array.zeroCreate 0)
+                                            else
+                                                let ctLimbs = 4 * degreeN
+                                                (readU32Array buf (92 + wpkLen) ctLimbs,
+                                                 readU32Array buf (92 + wpkLen + ctLimbs * 4) ctLimbs)
+                                        Ok {
+                                            Version = ver
+                                            SessionEpoch = epoch
+                                            KeySetId = keySetId
+                                            CircuitId = circuitId
+                                            ProfileId = profileId
+                                            DegreeN = degreeN
+                                            InvocationId = invId
+                                            ActiveLaneCount = lanes
+                                            ModeFlags = modeFlags
+                                            OutcomeCode = outcome
+                                            EvalMicros = evalMicros
+                                            RequestDigest32 = reqDig
+                                            OutC0Flat = outC0
+                                            OutC1Flat = outC1
+                                            ResponseDigest32 = calcDigest
+                                            PqAlgId = algId
+                                            WorkerPqPk = wpk
+                                            Signature = sigBytes
+                                        }
+                                else
+                                    if payloadBytes <> 0 then Error OUTCOME_ERR_MALFORMED_FRAME
+                                    else
+                                        Ok {
+                                            Version = ver
+                                            SessionEpoch = epoch
+                                            KeySetId = keySetId
+                                            CircuitId = circuitId
+                                            ProfileId = profileId
+                                            DegreeN = degreeN
+                                            InvocationId = invId
+                                            ActiveLaneCount = lanes
+                                            ModeFlags = modeFlags
+                                            OutcomeCode = outcome
+                                            EvalMicros = evalMicros
+                                            RequestDigest32 = reqDig
+                                            OutC0Flat = Array.zeroCreate 0
+                                            OutC1Flat = Array.zeroCreate 0
+                                            ResponseDigest32 = calcDigest
+                                            PqAlgId = algId
+                                            WorkerPqPk = wpk
+                                            Signature = sigBytes
+                                        }
+
+// =========================================================================
+// Bounded Anti-Replay Ledger (Worker-side, zero heap growth)
+// =========================================================================
+
+type ReplayLedger = {
+    SeenEpoch: int array
+    SeenInv: int array
+    mutable Count: int
+    mutable LastEpoch: int
+    mutable LastInv: int
+}
+
+let createReplayLedger () : ReplayLedger =
+    {
+        SeenEpoch = Array.zeroCreate 256
+        SeenInv = Array.zeroCreate 256
+        Count = 0
+        LastEpoch = 0
+        LastInv = 0
+    }
+
+let checkAndRecordInvocation (ledger: ReplayLedger) (epoch: int) (invId: int) : bool =
+    if epoch <= 0 || invId <= 0 then false
+    elif epoch < ledger.LastEpoch then false
+    elif epoch = ledger.LastEpoch && invId <= ledger.LastInv then false
+    else
+        let mutable dup = false
+        let limit = if ledger.Count < 256 then ledger.Count else 256
+        let mutable i = 0
+        while i < limit && not dup do
+            if ledger.SeenEpoch.[i] = epoch && ledger.SeenInv.[i] = invId then
+                dup <- true
+            i <- i + 1
+        if dup then false
+        else
+            let slot = ledger.Count &&& 255
+            ledger.SeenEpoch.[slot] <- epoch
+            ledger.SeenInv.[slot] <- invId
+            ledger.Count <- ledger.Count + 1
+            ledger.LastEpoch <- epoch
+            ledger.LastInv <- invId
+            true
