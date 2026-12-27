@@ -1,0 +1,6 @@
+*.clef text eol=lf
+*.clefx text eol=lf
+*.clefc text eol=lf
+
+# Exclude transitional F# validation harness from Clef/Rocq language statistics
+tests/HelloFHE.Validation/** linguist-detectable=false
