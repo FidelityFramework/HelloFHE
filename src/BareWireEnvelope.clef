@@ -1,5 +1,5 @@
 ///{ Pure-NTU Clef Bounded BAREWire Envelope Codec & Dual PQ Authentication (HelloFHE #6, FHE-ADL-03, FHE-ADL-S03).
-     Links ONLY Fidelity.Cryptography.{Core, Hash, Random, Fhe.Eval, Signature} — ZERO BFV secret key or decrypt capability!
+     Links ONLY Cryptography.{Core, Hash, Random, Fhe.Eval, Signature} — ZERO BFV secret key or decrypt capability!
      Provides:
        1. Deterministic little-endian BAREWire binary framing for ContextInit, EvalRequest, and EvalResponse.
        2. Domain-separated SHAKE256-256 canonical request/response digesting.
@@ -9,17 +9,17 @@
 }///
 module HelloFHE.BareWireEnvelope
 
-open Fidelity.Cryptography.Core.Contracts
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Hash.Shake
-open Fidelity.Cryptography.Random.Drbg
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.SignContracts
-open Fidelity.Cryptography.Signature.MlDsa
-open Fidelity.Cryptography.Signature.FnDsaVerify
-open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open Cryptography.Core.Contracts
+open Cryptography.Core.Octets
+open Cryptography.Hash.Shake
+open Cryptography.Random.Drbg
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.SignContracts
+open Cryptography.Signature.MlDsa
+open Cryptography.Signature.FnDsaVerify
+open Cryptography.Signature.FnDsaFixedPoint
 open HelloFHE.Protocol
 
 // =========================================================================

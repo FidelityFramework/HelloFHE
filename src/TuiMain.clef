@@ -298,7 +298,7 @@ let renderHelloFheFrame (frame: TermFrame) (sess: ClientSession) (inputBuf: stri
         if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"  Wrk Sig:  {tr.RespSigHex}.. (verified)" cMagenta ATTR_NONE; ry <- ry + 1
     else
         if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw $"Connected to isolated hellofhe-worker (PID {sess.WorkerPid})." cWhite ATTR_NONE; ry <- ry + 1
-        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Links ONLY Fidelity.Cryptography.Fhe.Eval (0 decrypt)." cGreen ATTR_NONE; ry <- ry + 1
+        if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Links ONLY Cryptography.Fhe.Eval (0 decrypt)." cGreen ATTR_NONE; ry <- ry + 1
         if ry < mainY + splitH - 1 then putLine frame (rightX + 2) ry rw "Verifies PQ signature + epoch + replay before eval." cMuted ATTR_NONE; ry <- ry + 1
 
     // 4. Bottom Box: WIRE AUDIT & DECRYPTED BARE OUTPUT (5 rows)

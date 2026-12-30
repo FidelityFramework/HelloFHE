@@ -1,5 +1,5 @@
 ///{ HelloFHE Increment 4-5 Packed SIMD Batching, Cache-Aware NTT, and Relinearization (#5).
-     Consumes Fidelity.Cryptography.Fhe.BfvNttRnsEval & BfvNttRns (4-limb BEHZ RNS Q=120b <= 214,
+     Consumes Cryptography.Fhe.BfvNttRnsEval & BfvNttRns (4-limb BEHZ RNS Q=120b <= 214,
      t=65537 == 1 mod 2N) to verify:
        1. Packed [0, 6, 100] -> [0, 42, 10100] agreeing with scalar baseline (unrelin 3-comp & relin 2-comp).
        2. Active lengths 1, 3, S-1, S and multi-batch split S+1 with zero-padding preservation.
@@ -9,10 +9,10 @@
 }///
 module HelloFHE.PackedBatch
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
-open Fidelity.Cryptography.Fhe.BfvNttRns
+open Cryptography.Core.Octets
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Fhe.BfvNttRns
 open HelloFHE.Arithmetic
 
 signature

@@ -1,5 +1,5 @@
 ///{ Pure-NTU Clef Strictly Isolated BFV Evaluator Worker Process (HelloFHE #6, FHE-ADL-S03).
-     Links ONLY Fidelity.Cryptography.Fhe.Eval (ZERO BFV secret key types, ZERO Decrypt symbol!).
+     Links ONLY Cryptography.Fhe.Eval (ZERO BFV secret key types, ZERO Decrypt symbol!).
      Communicates over length-prefixed BAREWire frames via:
        - `--pipe`: stdin (fd 0) -> stdout (fd 1) (for direct two-process pipe IPC and validation)
        - `--serve-unix <sockPath>`: AF_UNIX stream socket (for interactive hellofhe-tui & split-pane demos)
@@ -11,11 +11,11 @@
 }///
 module HelloFHE.WorkerMain
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open Cryptography.Core.Octets
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.FnDsaFixedPoint
 open HelloFHE.Protocol
 open HelloFHE.BareWireEnvelope
 open HelloFHE.PosixIpc

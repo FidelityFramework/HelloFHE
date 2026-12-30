@@ -174,9 +174,9 @@ let private checkBoundaryOutputs (binaryPath: string) (workDir: string) : Result
 
 let private copyHelloFheProjectForMutation (repoRoot: string) (dstDir: string) : unit =
     Directory.CreateDirectory(Path.Combine(dstDir, "src")) |> ignore
-    let cryptoAbs = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+    let cryptoAbs = Path.GetFullPath(Path.Combine(repoRoot, "../Cryptography"))
     let origFidproj = File.ReadAllText(Path.Combine(repoRoot, "HelloFHE.fidproj"))
-    let rewritten = origFidproj.Replace("../Fidelity.Cryptography", cryptoAbs, StringComparison.Ordinal)
+    let rewritten = origFidproj.Replace("../Cryptography", cryptoAbs, StringComparison.Ordinal)
     File.WriteAllText(Path.Combine(dstDir, "HelloFHE.fidproj"), rewritten)
     for rel in [ "src/Arithmetic.clef"; "src/Protocol.clef"; "src/Experiment.clef"; "src/BfvProvider.clef"; "src/PackedBatch.clef"; "src/Program.clef" ] do
         File.Copy(Path.Combine(repoRoot, rel), Path.Combine(dstDir, rel), true)
@@ -223,7 +223,7 @@ let private renderDossierTexts
         ("OPEN-COMPILER-DOSSIER-ENTRIES",
          $"Measured clef.dossier.v1 open[] contains {clefSummary.OpenEntries.Length} entries ({condBoundsEntries.Length} conditional_bounds on [{condFnList}]; {externFfiEntries.Length} extern_ffi entries with abi=[{externAbis}] / restsOn=[{externRestsOn}] on HelloFHE closures [{namedExternFns}] and anonymous lambdas, tracked as compiler emitter defect clef#234) and {clefSummary.ObligationsPending}/{clefSummary.ObligationsTotal} pending obligations.")
         ("OPEN-BFV-NOISE-BOUND-ROCQ",
-         "HelloFheBfv.v proves the unrelinearized 2->3 Square + padded Add algebraic expansion and decode margin over scalar Z (not polynomial ring Z[X]/(X^N+1)), and bfv_unrelin_decode_under_margin takes the reduced phase congruence hypothesis separately from bfv_unrelin_phase_expansion_exact. Worst-case depth-1 noise margin over Z[X]/(X^N+1) for N=8192 is verified via Fidelity.Cryptography BfvScale.evaluateDepth1Profile + BigInteger differential oracle (#65).")
+         "HelloFheBfv.v proves the unrelinearized 2->3 Square + padded Add algebraic expansion and decode margin over scalar Z (not polynomial ring Z[X]/(X^N+1)), and bfv_unrelin_decode_under_margin takes the reduced phase congruence hypothesis separately from bfv_unrelin_phase_expansion_exact. Worst-case depth-1 noise margin over Z[X]/(X^N+1) for N=8192 is verified via Cryptography BfvScale.evaluateDepth1Profile + BigInteger differential oracle (#65).")
         ("OPEN-EXPERIMENT-LIFECYCLE-ROCQ",
          "Stage-failure cleanup and resource conservation of Experiment.run are verified by live runtime fault injection (--fhe-faults across stages 1..7 + N=8192 Add fault + OOB) and real-source mutation MUT-2-CLEANUP-LEAK; formal Clef-to-Rocq control-flow extraction remains open.")
         ("OPEN-CLUTCH-PRHL-BFV",
@@ -232,7 +232,7 @@ let private renderDossierTexts
 
     let restsOnItems = [
         "Ring-LWE hardness for N=8192, Q=120-bit 4-limb BEHZ RNS (L=120 <= 214, Bossuat et al. CIC 1(4):26 / IACR 2024/463 Table 5.2 classical 128-bit, ternary secret, sigma=3.19)."
-        "Fidelity.Cryptography first-party BFV scalar & RNS BigInteger differential and ELF constant-time decrypt gates (Fidelity.Cryptography#24, #25, #65)."
+        "Cryptography first-party BFV scalar & RNS BigInteger differential and ELF constant-time decrypt gates (Cryptography#24, #25, #65)."
         "Deterministic test-seed isolation (*Internal entrypoints used for synchronous test harness; production custody uses *WithRandom per CRYPTO-ADL-04)."
         "Target x86-64 constant-time instruction execution contract for masked CT decrypt."
     ]
@@ -241,7 +241,7 @@ let private renderDossierTexts
         ("HelloFHE.Arithmetic.calculate / calculateAdmitted",
          "Clef ProofKernel require/ensure/prove [0,100]->[0,10100] + real-source mutations MUT-1A/MUT-1B (CCS8483)",
          "arithmetic_admitted_bounds, arithmetic_fixtures_exact, bfv_hello_fhe_t65537_admits_all_outputs")
-        ("Fidelity.Cryptography.Fhe.BfvEval / BfvNttRnsEval unrelinearized 2->3 Square + padded Add + CT 3-comp Decrypt",
+        ("Cryptography.Fhe.BfvEval / BfvNttRnsEval unrelinearized 2->3 Square + padded Add + CT 3-comp Decrypt",
          "Synchronous 0->0, 6->42, 100->10100 (N=8192 BEHZ RNS & N=256 scalar, PK & SK modes) with non-identity ciphertext witness",
          "Scalar-Z algebraic lemmas: bfv_decode_margin_exact, bfv_unrelin_square_add_phase_identity, bfv_unrelin_phase_expansion_exact, bfv_unrelin_decode_under_margin (polynomial-ring noise bound in OPEN-BFV-NOISE-BOUND-ROCQ)")
         ("HelloFHE.Experiment.run / HelloFHE.BfvProvider stage-failure resource retirement",
@@ -351,7 +351,7 @@ let private renderDossierTexts
     let jsonText = Encoding.UTF8.GetString(ms.ToArray()) + "\n"
 
     let sb = StringBuilder()
-    sb.AppendLine("# HelloFHE BFV Substantiation Dossier (`HelloFHE#4`, `Fidelity.Cryptography#25`)") |> ignore
+    sb.AppendLine("# HelloFHE BFV Substantiation Dossier (`HelloFHE#4`, `Cryptography#25`)") |> ignore
     sb.AppendLine() |> ignore
     sb.AppendLine("Mechanically generated by `tests/HelloFHE.Validation` — do not hand-edit.") |> ignore
     sb.AppendLine() |> ignore
@@ -395,7 +395,7 @@ let private renderDossierTexts
         sb.AppendLine($"| `{sym}` | {ev} | {thms} |") |> ignore
     sb.AppendLine() |> ignore
     sb.AppendLine("## SourceProofReceipt") |> ignore
-    sb.AppendLine($"- `Fidelity.Cryptography` HEAD: `{receipt.FidelityCryptographyHeadSha}`") |> ignore
+    sb.AppendLine($"- `Cryptography` HEAD: `{receipt.FidelityCryptographyHeadSha}`") |> ignore
     sb.AppendLine($"- `src/Arithmetic.clef` SHA-256: `{receipt.ArithmeticClefSha256}`") |> ignore
     sb.AppendLine($"- `src/Experiment.clef` SHA-256: `{receipt.ExperimentClefSha256}`") |> ignore
     sb.AppendLine($"- `src/BfvProvider.clef` SHA-256: `{receipt.BfvProviderClefSha256}`") |> ignore
@@ -434,13 +434,13 @@ let private runSuite (repoRoot: string) (rebindDossier: bool) : int =
     record (diskPy.Length = 0) "Hygiene#1 on-disk *.py" $"diskPy={diskPy.Length}"
     record (not (Directory.Exists(Path.Combine(repoRoot, "docs")))) "Hygiene#2 docs/ retired" "docs/ absent"
 
-    // Pin sibling Fidelity.Cryptography revision
-    let cryptoRepoDir = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+    // Pin sibling Cryptography revision
+    let cryptoRepoDir = Path.GetFullPath(Path.Combine(repoRoot, "../Cryptography"))
     let cryptoHeadSha =
         match runProcess "git" cryptoRepoDir [ "rev-parse"; "HEAD" ] 15_000 None with
         | Ok r when r.ExitCode = 0 -> r.StdOut.Trim()
         | _ -> ""
-    record (cryptoHeadSha.Length = 40) "Sibling Fidelity.Cryptography revision" $"HEAD={cryptoHeadSha}"
+    record (cryptoHeadSha.Length = 40) "Sibling Cryptography revision" $"HEAD={cryptoHeadSha}"
 
     // 2. Resolve clef binary ONCE and use that exact path for both hashing and execution
     let clefPathOpt =
@@ -1105,7 +1105,7 @@ let private runProcessBoundarySuite (repoRoot: string) : int =
                 | _ -> record false "ELF symbol isolation gate" "nm failed on worker, tui, or test binary"
 
             // 3. Extract TWO DISTINCT oracle-admitted FN-DSA-512 bases (kat512[1] for Client, kat512[6] for Worker)
-            let cryptoRoot = Path.GetFullPath(Path.Combine(repoRoot, "../Fidelity.Cryptography"))
+            let cryptoRoot = Path.GetFullPath(Path.Combine(repoRoot, "../Cryptography"))
             let clientBasisPath = Path.Combine(tempDir, "client-fndsa512.txt")
             let workerBasisPath = Path.Combine(tempDir, "worker-fndsa512.txt")
             let hasDistinctFnDsaBases =

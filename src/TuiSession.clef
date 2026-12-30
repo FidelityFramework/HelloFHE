@@ -10,12 +10,12 @@
 }///
 module HelloFHE.TuiSession
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
-open Fidelity.Cryptography.Fhe.BfvNttRns
-open Fidelity.Cryptography.Signature.VerifyContracts
-open Fidelity.Cryptography.Signature.FnDsaFixedPoint
+open Cryptography.Core.Octets
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Fhe.BfvNttRns
+open Cryptography.Signature.VerifyContracts
+open Cryptography.Signature.FnDsaFixedPoint
 open HelloFHE.Protocol
 open HelloFHE.BareWireEnvelope
 open HelloFHE.PosixIpc

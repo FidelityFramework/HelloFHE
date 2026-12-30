@@ -11,7 +11,7 @@
 
 ## Cryptography
 
-- Implement cryptographic algorithms in first-party Clef within Fidelity.Cryptography.
+- Implement cryptographic algorithms in first-party Clef within Cryptography.
 - Study and cite OpenFHE as reference material. Do not copy, port or bind its implementation.
 - Develop Tier 1-4 proof instrumentation in the PSG and MLIR/SMT lowering as engineering work. Keep runtime observation separate from the proof workflow.
 - Run all validation and mutation controls through typed `.NET` harnesses under Bozzetto leases (zero Python tooling).

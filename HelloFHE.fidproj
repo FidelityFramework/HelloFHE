@@ -1,7 +1,7 @@
 [package]
 name = "HelloFHE"
 version = "0.2.0"
-description = "First-party Pure-NTU Clef demonstrator for encrypted x * x + x over Fidelity.Cryptography BFV"
+description = "First-party Pure-NTU Clef demonstrator for encrypted x * x + x over Cryptography BFV"
 
 [compilation]
 target = "executable"
@@ -10,10 +10,10 @@ target = "executable"
 word_size = 64
 
 [dependencies]
-Fidelity.Cryptography.Core = { path = "../Fidelity.Cryptography/src/Core/Fidelity.Cryptography.Core.fidproj" }
-Fidelity.Cryptography.Hash = { path = "../Fidelity.Cryptography/src/Hash/Fidelity.Cryptography.Hash.fidproj" }
-Fidelity.Cryptography.Lattice = { path = "../Fidelity.Cryptography/src/Lattice/Fidelity.Cryptography.Lattice.fidproj" }
-Fidelity.Cryptography.Fhe = { path = "../Fidelity.Cryptography/src/Fhe/Fidelity.Cryptography.Fhe.fidproj" }
+Cryptography.Core = { path = "../Cryptography/src/Core/Cryptography.Core.fidproj" }
+Cryptography.Hash = { path = "../Cryptography/src/Hash/Cryptography.Hash.fidproj" }
+Cryptography.Lattice = { path = "../Cryptography/src/Lattice/Cryptography.Lattice.fidproj" }
+Cryptography.Fhe = { path = "../Cryptography/src/Fhe/Cryptography.Fhe.fidproj" }
 
 [build]
 sources = [

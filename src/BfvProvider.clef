@@ -1,4 +1,4 @@
-///{ First-party Fidelity.Cryptography BFV Provider for HelloFHE Increment 3 (#4, Fidelity.Cryptography#25).
+///{ First-party Cryptography BFV Provider for HelloFHE Increment 3 (#4, Cryptography#25).
      Connects HelloFHE.Experiment.run (ClientCalls + EvaluatorCalls) to:
        1. Admitted N=8192, t=65537 4-limb BEHZ RNS profile (BfvNttRnsEval.bfvRnsProfile8192, L=120b <= 214,
           FHE-ADL-01 / CRYPTO-ADL-13) with unrelinearized 2->3 Square + padded Add + CT 3-comp Decrypt.
@@ -9,12 +9,12 @@
 }///
 module HelloFHE.BfvProvider
 
-open Fidelity.Cryptography.Core.Octets
-open Fidelity.Cryptography.Fhe.BfvRing
-open Fidelity.Cryptography.Fhe.BfvEval
-open Fidelity.Cryptography.Fhe.Bfv
-open Fidelity.Cryptography.Fhe.BfvNttRnsEval
-open Fidelity.Cryptography.Fhe.BfvNttRns
+open Cryptography.Core.Octets
+open Cryptography.Fhe.BfvRing
+open Cryptography.Fhe.BfvEval
+open Cryptography.Fhe.Bfv
+open Cryptography.Fhe.BfvNttRnsEval
+open Cryptography.Fhe.BfvNttRns
 open HelloFHE.Protocol
 open HelloFHE.Experiment
 
@@ -206,7 +206,7 @@ module BfvProvider =
           NonIdentityCiphertextObserved = counters.[7] = 1
           AllResourcesConserved = conserved }
 
-    // Synchronous HelloFHE.Experiment.run over Fidelity.Cryptography scalar BFV N=256 profile (#25).
+    // Synchronous HelloFHE.Experiment.run over Cryptography scalar BFV N=256 profile (#25).
     let runScalar256Sync (usePublicKey: bool) (seedTag: int) (failStage: int) (input: int) : BfvRunSummary =
         let counters : int array = Array.zeroCreate 8
         let profile = BfvEval.bfvScalarProfile256 ()

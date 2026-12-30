@@ -1,7 +1,7 @@
 module HelloFHE.Protocol
 
 // Application call surfaces for a synchronous encrypted experiment over first-party
-// Fidelity.Cryptography BFV operations (see HelloFHE Wiki: Overview-and-Foundations
+// Cryptography BFV operations (see HelloFHE Wiki: Overview-and-Foundations
 // and First-Party-Cryptography). Owned Clef state/value types remain abstract.
 type ClientCalls<'Client, 'Evaluator, 'Ciphertext, 'Failure> =
     { Create: unit -> Result<'Client, 'Failure>
